@@ -1,0 +1,18 @@
+[package]
+name = "mydive-transceiver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+mydive-auth = { path = "../mydive-auth" }
+mydive-protocol = { path = "../mydive-protocol" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+webrtc.workspace = true

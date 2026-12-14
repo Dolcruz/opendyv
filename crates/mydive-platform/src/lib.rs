@@ -1,0 +1,128 @@
+pub mod audio;
+pub mod capture;
+pub mod display;
+pub mod input;
+pub mod overlay;
+
+use serde::{Deserialize, Serialize};
+
+pub use audio::{AudioDeviceSummary, probe_audio_devices};
+pub use capture::{EncodedVideoFrame, H264ScreenCapturer};
+pub use display::{DisplayInfo, list_displays, primary_display};
+pub use input::{DesktopCommandExecutor, ExecutorConfig, InputBackendKind};
+pub use overlay::{OverlayDrawable, OverlayState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayServer {
+    Wayland,
+    X11,
+    Windows,
+    MacOS,
+    Headless,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlatformDiagnostics {
+    pub os: String,
+    pub arch: String,
+    pub display_server: DisplayServer,
+    pub input_backend: InputBackendKind,
+    pub displays: Vec<DisplayInfo>,
+    pub audio_devices: Vec<AudioDeviceSummary>,
+    pub notes: Vec<String>,
+}
+
+/// Auto-detects the active OS & display server (Linux Wayland vs X11, Windows, macOS).
+pub fn detect_display_server() -> DisplayServer {
+    #[cfg(target_os = "macos")]
+    {
+        DisplayServer::MacOS
+    }
+    #[cfg(target_os = "windows")]
+    {
+        DisplayServer::Windows
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let session_type = std::env::var("XDG_SESSION_TYPE")
+            .unwrap_or_default()
+            .to_lowercase();
+        let has_wayland = std::env::var("WAYLAND_DISPLAY")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        let has_x11 = std::env::var("DISPLAY")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        if session_type == "wayland" || has_wayland {
+            DisplayServer::Wayland
+        } else if session_type == "x11" || has_x11 {
+            DisplayServer::X11
+        } else {
+            DisplayServer::Headless
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        DisplayServer::Headless
+    }
+}
+
+pub fn collect_diagnostics() -> PlatformDiagnostics {
+    let display_server = detect_display_server();
+    let input_backend = input::detect_input_backend(display_server);
+    let displays = list_displays().unwrap_or_default();
+    let audio_devices = probe_audio_devices();
+    let mut notes = Vec::new();
+
+    match display_server {
+        DisplayServer::Wayland => {
+            notes.push("Wayland detected: screen capture uses XDG Desktop Portal / PipeWire (via xcap).".into());
+            match input_backend {
+                InputBackendKind::LinuxYdotool => {
+                    notes.push("Input injection will use `ydotool` (ensure `ydotoold` daemon is running with /dev/uinput access).".into());
+                }
+                InputBackendKind::Enigo => {
+                    notes.push("Input injection uses enigo; if Wayland compositor blocks synthetic input, install `ydotool` + `ydotoold`.".into());
+                }
+                _ => {}
+            }
+        }
+        DisplayServer::X11 => {
+            notes.push("X11 detected: screen capture uses XCB/XShm (xcap); input uses XTest (enigo) or `xdotool`.".into());
+        }
+        DisplayServer::Windows => {
+            notes.push("Windows detected: screen capture uses DXGI (xcap); input uses Win32 SendInput (enigo).".into());
+        }
+        DisplayServer::MacOS => {
+            notes.push("macOS detected: grant Screen Recording and Accessibility permissions in System Settings for live capture/control.".into());
+        }
+        DisplayServer::Headless => {
+            notes.push("No active graphical session detected ($WAYLAND_DISPLAY / $DISPLAY unset).".into());
+        }
+    }
+
+    PlatformDiagnostics {
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        display_server,
+        input_backend,
+        displays,
+        audio_devices,
+        notes,
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlatformError {
+    #[error("screen capture error: {0}")]
+    Capture(String),
+    #[error("H.264 encoding error: {0}")]
+    Encode(String),
+    #[error("input execution error: {0}")]
+    Input(String),
+    #[error("audio device error: {0}")]
+    Audio(String),
+    #[error("no display found")]
+    NoDisplay,
+}

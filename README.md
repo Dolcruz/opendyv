@@ -2,4 +2,59 @@
 
 # mydive
 
-Created in [T3 Code](https://t3.codes).
+Cross-platform native **Rust** client for **OpenAI Skydive** targeting **Linux (Wayland + X11)**, **Windows**, and **macOS**.
+
+Built by reverse-engineering the macOS-exclusive `Skydive.app` (`com.openai.sky.dive`) wire protocol with [REA](https://github.com/morluto/rea). See [docs/protocol.md](docs/protocol.md) for the complete extracted protocol specification.
+
+## Architecture
+
+| Crate | Purpose |
+| --- | --- |
+| `mydive-protocol` | Strongly-typed Skydive v1 wire protocol: `SkydiveAppBootstrap`, SDP offer/answer, all DataChannel `ServerEvent` / `ClientEvent` JSON schemas, desktop & ink command AST + DSL parser, memory & telemetry types |
+| `mydive-auth` | ChatGPT/Codex OAuth resolver (`$MYDIVE_ACCESS_TOKEN`, `~/.codex/auth.json`, and `codex app-server` JSON-RPC) + `/backend-api/tbo/primary` & `/backend-api/wham/usage` client |
+| `mydive-transceiver` | Pure-Rust `webrtc-rs` peer connection (`video/H264` track `"screen"`, `audio/opus` 48 kHz stereo, pre-negotiated DataChannel `id=0` `label=""`) + HTTP SDP signaling client (`https://chatgpt.com/realtime/sd`) |
+| `mydive-platform` | Cross-platform screen capture (`xcap`: PipeWire/XDG Portal & X11 on Linux, DXGI on Windows, CoreGraphics on macOS), OpenH264 Annex-B encoder, input injection (`enigo` + Linux Wayland `ydotool` auto-detection), audio device probe (`cpal`), and overlay state machine |
+| `mydive-app` | `mydive` CLI, interactive live session runner, diagnostics (`doctor`, `probe`, `auth`, `exec`), and cross-platform floating `egui` launcher (`gui`) |
+
+## Quick Start
+
+```bash
+# Build the workspace
+cargo build --release
+
+# Inspect your OS, display server (Wayland/X11/Windows/macOS), monitors, audio, and auth
+cargo run -- doctor
+
+# Authenticate via Codex CLI (or reuse existing ~/.codex/auth.json)
+cargo run -- auth status
+cargo run -- auth login
+
+# Probe Skydive backend entitlement & usage endpoints
+cargo run -- probe
+
+# Test local command parsing/execution safely
+cargo run -- exec "move 640,360" --dry-run
+
+# Run a live Skydive session (add --dry-run to inspect commands without moving the cursor)
+cargo run -- run "Describe what is on my screen" --dry-run
+
+# Launch the floating cross-platform launcher UI
+cargo run -- gui
+```
+
+## Platform Notes
+
+### Linux (Wayland & X11)
+- **Display server auto-detection**: Detects `$XDG_SESSION_TYPE` / `$WAYLAND_DISPLAY` / `$DISPLAY`.
+- **Screen capture**: Uses `xcap` (XDG Desktop Portal + PipeWire on Wayland; XCB/XShm on X11).
+  - Build deps on Debian/Ubuntu: `sudo apt install pkg-config libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libpipewire-0.3-dev libclang-dev libasound2-dev libxdo-dev libegl1-mesa-dev`
+- **Input injection**:
+  - **X11**: Uses XTest directly via `enigo`.
+  - **Wayland**: Auto-detects `ydotool` (backed by `/dev/uinput`). Start `ydotoold` with access to `/dev/uinput` for synthetic pointer/keyboard events on compositors that restrict Wayland input protocols.
+
+### Windows
+- Screen capture uses DXGI (`xcap`), input uses Win32 `SendInput` (`enigo`), audio uses WASAPI (`cpal`).
+- Build directly with MSVC Rust toolchain: `cargo build --release`.
+
+### macOS
+- Grant **Screen Recording** and **Accessibility** permissions to your terminal or `mydive` binary in **System Settings → Privacy & Security**.

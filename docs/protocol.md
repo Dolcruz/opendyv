@@ -1,0 +1,102 @@
+# Skydive v1 Wire Protocol Specification
+
+Reverse-engineered from `/Applications/ChatGPT.app/Contents/Resources/Skydive.app` (`com.openai.sky.dive`, v26.1213.1002518, commit `8669f6d18f21afd95f8c96c3555a3cce6f89c687`) using REA (`morluto/rea`).
+
+## 1. Authentication & Account Discovery
+
+Skydive authenticates via the local Codex CLI / ChatGPT OAuth session:
+
+1. **Primary (`codex app-server`)**: Spawns `codex app-server` (found via `CODEX_CLI_PATH`, bundled helper, or `PATH`) and exchanges JSON-RPC requests (`initialize`, `account/read`, `account/login/start`, `configRequirements/read`) to obtain `accessToken` and `accountId`.
+2. **Fallback (`$CODEX_HOME/auth.json` or `~/.codex/auth.json`)**: Reads `tokens.access_token` and `tokens.account_id`.
+3. **Access / Engine / Usage Endpoints**:
+   - `GET https://chatgpt.com/backend-api/tbo/primary`
+     - Headers: `Authorization: Bearer <token>`, `ChatGPT-Account-ID: <account_id>`, `Accept: application/json`, `OAI-Client-Version: <version>`, `X-OpenAI-Product-Sku: <sku>`
+   - `GET https://chatgpt.com/backend-api/wham/usage`
+     - Headers: `Authorization: Bearer <token>`, `ChatGPT-Account-ID: <account_id>`
+
+## 2. WebRTC Signaling (`SkydiveTransceiver`)
+
+- **Default signaling URL**: `https://chatgpt.com/realtime/sd` (internal scheme `https+skydive-v1://chatgpt.com/realtime/sd`; local/alternate path `/v1/connect`).
+- **HTTP Request**:
+  - Method: `POST`
+  - Headers:
+    - `Content-Type: application/json`
+    - `User-Agent: Skydive/1.0 (<OS>) SkydiveEvents/1`
+    - `Authorization: Bearer <token>`
+    - `ChatGPT-Account-Id: <account_id>` (when present)
+    - `X-Skydive-Preview: ...` (optional preview header)
+  - Body (max 10 MiB total; `session` max 8 MiB):
+    ```json
+    {
+      "session": {
+        "model": "...",
+        "messages": [],
+        "context": "...",
+        "reasoning_effort": "medium",
+        "symbolic_hotkeys": false,
+        "previews": true,
+        "canvases": true,
+        "ink": true,
+        "inspect": true
+      },
+      "transport": {
+        "type": "webrtc",
+        "sdp": "v=0\r\n..."
+      }
+    }
+    ```
+- **HTTP Response** (`200 OK`):
+  ```json
+  {
+    "session": { "id": "..." },
+    "transport": { "type": "answer", "sdp": "v=0\r\n..." }
+  }
+  ```
+
+## 3. WebRTC Media & DataChannel Configuration
+
+Extracted directly from `SkydiveTransceiver.LocalPeer` (`0x100bd5478` and `0x100bd5cc0..0x100bd5d04`):
+
+- **Video track**: Track ID `"screen"`, codec **H.264** (`profile-level-id`, `packetization-mode=1`, `level-asymmetry-allowed=1`), Annex-B frames.
+- **Audio track**: Codec **Opus** (48 kHz stereo PCM).
+- **DataChannel**:
+  - **Pre-negotiated**: `negotiated = true`, `id = 0`, `ordered = true`, `label = ""` (empty string).
+  - Message size limit: 65,536 bytes (`64 KiB`) UTF-8 JSON.
+
+## 4. DataChannel JSON Events (`SkydiveAppEvent`)
+
+### Server -> Client
+| `type` | Purpose |
+| --- | --- |
+| `session.created` | Confirms session ID matches WebRTC answer and signals readiness |
+| `input.accepted` | Confirms receipt of client input / submission |
+| `computer.commands` | Batch of desktop/drawing/task commands (`updates[]` with `begin`/`delta`/`ready`/`cancelled`) |
+| `computer.label.updated` | Status/label text update (`label_id`, `title`) |
+| `computer.safety.started` | Safety/guardian check started (`check_id`) |
+| `computer.safety.finished` | Safety/guardian outcome (`check_id`, `outcome`: `allowed`/`blocked`/`cancelled`/`unavailable`, `explanation`) |
+| `computer.inspect.started` | Desktop/UI inspection started |
+| `tool.call` | Tool invocation (`call_id`, payload) |
+| `telemetry.frame` | Inference token & frame timing metrics |
+| `memory.update` / `memory.update.chunk` | Sealed task/history state mutations |
+| `memory.history.request` | Server requests paginated local history |
+| `memory.attachment.request` / `.chunk` / `.unavailable` | Sealed attachment transfer |
+| `error` | Protocol or service error (`code`, `message`) |
+| `session.closed` | Session termination (`reason`: `client_closed`/`expired`/`protocol_error`/`server_closed`) |
+
+### Client -> Server
+| `type` | Purpose |
+| --- | --- |
+| `input.text.append` | Send user prompt/message (`event_id`, `text`, optional `submission_id`) |
+| `computer.command.results` | Report executed command outcomes (`batch_seq`, `results[]`, timings) |
+| `computer.input.nack` | Reject stale/conflicting command batch |
+| `tool.result.submit` | Submit tool execution result (`call_id`, output) |
+| `annotations.clear` | Clear active overlay drawings |
+| `audio_clear` | Interrupt/clear queued assistant audio playback |
+| `telemetry.report` | Batched client startup/command/guardian telemetry |
+
+## 5. Desktop & Drawing Commands (`Command.Kind`)
+
+- **Pointer / Keyboard**: `move`, `click`, `drag`, `scroll`, `press`, `hold`, `hotkey`, `text`, `release`
+- **Flow / Control**: `sleep`, `wait`, `stop`, `hangup`, `inspect`, `confirm`, `confirm.cancel`
+- **Overlay / Ink**: `box`, `fill`, `rect`, `line`, `platter`, `circle`, `arc`, `polyline`, `label`, `canvas`, `canvas.list`, `ink`, `angle`, `annotations.clear`
+- **Tasks**: `task.activate`, `task.dismiss`, `task.finish`
