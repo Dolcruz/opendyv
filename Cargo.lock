@@ -3309,6 +3309,7 @@ dependencies = [
  "opendyv-protocol",
  "opendyv-transceiver",
  "openh264",
+ "reis",
  "reqwest",
  "rtc",
  "serde",
@@ -3320,6 +3321,7 @@ dependencies = [
  "wayland-protocols-wlr 0.3.12",
  "webrtc",
  "winit",
+ "xkbcommon",
 ]
 
 [[package]]
