@@ -2,11 +2,11 @@
 
 An unofficial Windows preview of [OpenDyv](https://github.com/OttoOps/opendyv), based on v0.17.0. A floating voice controller for OpenAI Skydive, with a German interface, live microphone level, keyboard controls and hardware-accelerated screen sharing.
 
-[Download the portable Windows x64 preview](https://github.com/Dolcruz/opendyv/releases/tag/windows-preview.4) · [Watch the demo](https://github.com/Dolcruz/opendyv/releases/download/windows-preview.1/OpenDyv-Windows.mp4) · [Implementation notes](windows/README.md)
+[Download the portable Windows x64 preview](https://github.com/Dolcruz/opendyv/releases/tag/windows-preview.5) · [Watch the demo](https://github.com/Dolcruz/opendyv/releases/download/windows-preview.1/OpenDyv-Windows.mp4) · [Implementation notes](windows/README.md)
 
 ![OpenDyv floating voice controller in test mode](assets/windows/controls.png)
 
-Extract the ZIP and open **OpenDyv.cmd**. You need an eligible ChatGPT account with Skydive access. Use an existing Codex sign-in or run `opendyv.exe auth login` in the extracted folder. No API key is required. This client cannot grant access to the service.
+Extract the ZIP and double-click **opendyv.exe**. You need an eligible ChatGPT account with Skydive access. Use an existing Codex sign-in or run `opendyv.exe auth login` in the extracted folder. No API key is required. This client cannot grant access to the service.
 
 Open the arrow to choose **Alle Bildschirme** for a single panoramic view of every connected monitor. Leave it unchecked to share only the primary display.
 

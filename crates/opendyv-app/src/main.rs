@@ -179,6 +179,16 @@ enum AuthAction {
 
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
+    // Explorer launches the console executable without a subcommand.
+    // Detach only this process so a shared terminal stays visible.
+    #[cfg(windows)]
+    let cli = if std::env::args_os().len() == 1 {
+        unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+        Cli::parse_from(["opendyv", "gui"])
+    } else {
+        Cli::parse()
+    };
+    #[cfg(not(windows))]
     let cli = Cli::parse();
     if !matches!(cli.command, Commands::Update(_)) {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));

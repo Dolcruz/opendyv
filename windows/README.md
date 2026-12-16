@@ -1,5 +1,7 @@
 # Windows voice controller
 
+Extract the ZIP and double-click **opendyv.exe**. This opens the toolbar without starting a session. Use `opendyv.exe --help` for command-line options.
+
 The toolbar stays at the top of the primary monitor when opened. Drag the logo to move it. Closing it stops the current session.
 
 | Control | What happens |
