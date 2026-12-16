@@ -4066,6 +4066,7 @@ pub async fn run_with_hooks(
     }
 
     let mut peer = PeerConfig::default();
+    peer.high_resolution = cfg!(windows) && desktop.is_some() && !opts.no_video;
     if let Some(ice_servers) = opts.ice_servers {
         peer.ice_servers = ice_servers;
     }

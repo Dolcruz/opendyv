@@ -191,6 +191,8 @@ impl InboundAudioReceiver {
 
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
+    /// Require H.264 Level 5.1 for the shared Windows desktop.
+    pub high_resolution: bool,
     /// None opens an ordered channel in-band with DCEP.
     pub negotiated_channel_id: Option<u16>,
     pub ice_servers: Vec<String>,
@@ -211,6 +213,7 @@ pub struct PeerConfig {
 impl Default for PeerConfig {
     fn default() -> Self {
         Self {
+            high_resolution: false,
             negotiated_channel_id: Some(DATACHANNEL_ID),
             ice_servers: vec!["stun:stun.l.google.com:19302".to_string()],
             loopback_only: false,
@@ -583,6 +586,7 @@ impl OverflowDiagnostics {
 type CloseOutcomeReceiver = watch::Receiver<Option<Result<(), String>>>;
 
 pub struct TransceiverPeer {
+    high_resolution: bool,
     pc: Arc<dyn PeerConnection>,
     dc: Arc<dyn DataChannel>,
     last_sent: Arc<StdMutex<Option<String>>>,
@@ -653,7 +657,7 @@ impl Drop for TransceiverPeer {
 
 impl TransceiverPeer {
     /// Creates the WebRTC peer connection matching `SkydiveTransceiver.LocalPeer`:
-    /// - Video track `"screen"` with H.264 (`packetization-mode=1;level-asymmetry-allowed=1;profile-level-id=42e01f`)
+    /// - Video track `"screen"` with H.264 (`packetization-mode=1;level-asymmetry-allowed=1;profile-level-id=42e01f`, or `42e033` for high-resolution desktops)
     /// - Audio track with Opus 48 kHz stereo
     /// - Ordered DataChannel with an empty label
     pub async fn create(config: PeerConfig) -> Result<Self, TransceiverError> {
@@ -693,7 +697,10 @@ impl TransceiverPeer {
             mime_type: MIME_TYPE_H264.to_owned(),
             clock_rate: 90_000,
             channels: 0,
-            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
+            sdp_fmtp_line: format!(
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={}",
+                if config.high_resolution { "42e033" } else { "42e01f" }
+            ),
             rtcp_feedback: vec![],
         };
 
@@ -816,6 +823,7 @@ impl TransceiverPeer {
         );
 
         Ok(Self {
+            high_resolution: config.high_resolution,
             pc,
             dc,
             last_sent: Default::default(),
@@ -897,6 +905,9 @@ impl TransceiverPeer {
         }
 
         let sdp = if self.loopback_only { loopback_candidates_only(&sdp)? } else { sdp };
+        if self.high_resolution && !accepts_desktop_video(&sdp) {
+            return Err(TransceiverError::InvalidAnswer("Desktop video requires H.264 Level 5.1".into()));
+        }
         let proposed_pt = answer_opus_payload_type(&sdp);
         let proposed_audio =
             if self.audio.is_some() { answer_negotiated_audio(&sdp) } else { NegotiatedAudio::default() };
@@ -1811,6 +1822,25 @@ fn answer_negotiated_audio(sdp: &str) -> NegotiatedAudio {
     negotiated
 }
 
+fn accepts_desktop_video(sdp: &str) -> bool {
+    let Ok(parsed) = SessionDescription::unmarshal(&mut Cursor::new(sdp.as_bytes())) else {
+        return false;
+    };
+    let pt = VIDEO_PAYLOAD_TYPE.to_string();
+    parsed.media_descriptions.iter().any(|m| {
+        m.media_name.media == "video"
+            && m.media_name.port.value != 0
+            && m.media_name.formats.contains(&pt)
+            && !m.attributes.iter().any(|a| matches!(a.key.as_str(), "inactive" | "sendonly"))
+            && m.attributes.iter().filter(|a| a.key == "fmtp").any(|a| {
+                let Some((payload, params)) = a.value.as_deref().and_then(|v| v.split_once(' ')) else {
+                    return false;
+                };
+                payload == pt && params.split(';').any(|p| p.trim().eq_ignore_ascii_case("profile-level-id=42e033"))
+            })
+    })
+}
+
 fn answer_opus_payload_type(sdp: &str) -> Option<u8> {
     let parsed = SessionDescription::unmarshal(&mut Cursor::new(sdp.as_bytes())).ok()?;
     for media in &parsed.media_descriptions {
@@ -2684,6 +2714,15 @@ a=end-of-candidates\r\n";
 
     fn rtp_packet(seq: u16, ts: u32, payload_type: u8, payload: Bytes) -> rtc::rtp::packet::Packet {
         rtp_packet_with_ssrc(seq, ts, payload_type, MOCK_AUDIO_SSRC, payload)
+    }
+
+    #[test]
+    fn desktop_video_requires_the_accepted_video_payload_and_level() {
+        let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=recvonly\r\na=fmtp:102 packetization-mode=1;profile-level-id=42e033\r\n";
+        assert!(accepts_desktop_video(sdp));
+        for (from, to) in [("42e033", "42e01f"), ("102 ", "101 "), ("video 9", "video 0"), ("recvonly", "inactive")] {
+            assert!(!accepts_desktop_video(&sdp.replace(from, to)));
+        }
     }
 
     #[test]

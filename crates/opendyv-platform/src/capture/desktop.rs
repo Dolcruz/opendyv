@@ -30,7 +30,7 @@ impl H264ScreenCapturer {
     ) -> Result<Self, PlatformError> {
         let display = layout.desktop_bounds()?;
         layout.check_desktop(&crate::list_displays_detailed()?)?;
-        let (width, height) = compute_encoded_dimensions(display.width, display.height, 0, fps)?;
+        let (width, height) = dimensions_at_level(display.width, display.height, 0, fps, VideoLevel::Desktop)?;
         let mut tiles = Vec::new();
         for output in &layout.displays {
             let opened = open_platform_backend_cancellable(&CaptureTarget::Display(output.clone()), cancel)?;
@@ -51,10 +51,11 @@ impl H264ScreenCapturer {
         let coordinate_space = layout.coordinate_space;
         let backend =
             Box::new(Desktop { layout, tiles, width, height, canvas: vec![0; width * height * 4], initialized: false });
-        Self::from_opened(
+        Self::from_opened_at_level(
             OpenedBackend { backend, display, coordinate_space, initial_source_size: (width as u32, height as u32) },
             0,
             fps,
+            VideoLevel::Desktop,
         )
     }
 }
@@ -88,7 +89,14 @@ impl CaptureBackend for Desktop {
             if (frame.width, frame.height) != (t.output.width as usize, t.output.height as usize) {
                 return Err(PlatformError::Capture("Unexpected monitor size".into()));
             }
-            let scaled = resample_rgba_triangle(&frame.rgba, frame.width, frame.height, t.w, t.h)?;
+            let scaled = resample_rgba(
+                &frame.rgba,
+                frame.width,
+                frame.height,
+                t.w,
+                t.h,
+                fast_image_resize::FilterType::CatmullRom,
+            )?;
             for (row, src) in scaled.chunks_exact(t.w * 4).enumerate() {
                 let pos = ((t.y + row) * self.width + t.x) * 4;
                 self.canvas[pos..pos + src.len()].copy_from_slice(src);
@@ -148,6 +156,18 @@ mod tests {
         }
         assert!(edge(352, 1440, h) > 0);
         assert_eq!(edge(7040, 7040, w), w);
+    }
+
+    #[test]
+    fn high_resolution_desktop_preserves_aspect_and_level_limits() {
+        let (w, h) = dimensions_at_level(7040, 1440, 0, 12, VideoLevel::Desktop).unwrap();
+        assert_eq!((w, h), (3840, 786));
+        assert_eq!(edge(7040, 7040, w), w);
+        for fps in [12, 60, 120] {
+            let (w, h) = dimensions_at_level(7680, 4320, 0, fps, VideoLevel::Desktop).unwrap();
+            let blocks = w.div_ceil(16) * h.div_ceil(16);
+            assert!(w <= 3840 && h <= 2160 && blocks <= 36_864 && blocks * fps as usize <= 983_040);
+        }
     }
 
     #[test]

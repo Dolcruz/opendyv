@@ -22,7 +22,9 @@ Open the arrow before starting a session. **Alle Bildschirme** shares every moni
 
 Positions match Windows Display Settings, including negative coordinates and vertical offsets. Empty regions render black. Absolute pointer targets in these gaps are rejected. A changed layout invalidates the selection. Stop, uncheck the box, then select it again to bind the new arrangement.
 
-All-screen mode uses the available H.264 Level 3.1 budget across the whole desktop instead of the single-screen 1280-pixel width target. For example, a 7040×1440 desktop encodes to 2116×432 at 12 fps. All monitors appear together, so small text may be difficult to read. Use the main screen alone for detailed text. Close sensitive windows on all screens before starting, even in test mode.
+All-screen mode negotiates H.264 Level 5.1 and uses a Catmull–Rom filter to retain fine strokes. A 7040×1440 desktop encodes to 3840×786 at 12 fps with a target bitrate of 8 Mbit/s. The encoder scales to fit 3840×2160 (reversed for portrait), 36,864 macroblocks per frame and 983,040 per second. The bitrate target is capped at 8 Mbit/s. Actual traffic varies. Slow uplinks or software encoding can add latency. If the server declines Level 5.1, the session stops before sending frames. Uncheck **Alle Bildschirme** to use Level 3.1 on the primary display.
+
+All monitors appear together. Very small text can still be difficult to read. Close sensitive windows on all screens before starting, even in test mode.
 
 ## Build from source
 

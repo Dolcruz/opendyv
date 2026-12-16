@@ -75,7 +75,11 @@ impl H264SpsInfo {
     /// `constraint_set1_flag == 1`) at or below Level 3.1 (`level_idc <= 31`), compatible with
     /// Skydive's advertised SDP `profile-level-id=42e01f`.
     pub const fn is_compatible_with_42e01f(&self) -> bool {
-        self.profile_idc == 66 && (self.constraint_flags & 0x40) != 0 && self.level_idc <= 31
+        self.compatible(VideoLevel::Standard)
+    }
+
+    const fn compatible(&self, level: VideoLevel) -> bool {
+        self.profile_idc == 66 && (self.constraint_flags & 0x40) != 0 && self.level_idc <= level as u8
     }
 }
 
@@ -153,13 +157,14 @@ struct OpenedBackend {
 /// Captures frames through a platform-specific backend (XDG Desktop Portal `ScreenCast` + PipeWire
 /// on Linux Wayland, direct bounded X11 XShm/GetImage on Linux X11, `xcap` on Windows/macOS),
 /// resamples RGBA with a separable bilinear/triangle filter, converts to I420 YUV, and encodes
-/// Constrained-Baseline-compatible Level 3.1 H.264 Annex-B for Skydive's `"screen"` WebRTC track.
+/// Constrained-Baseline-compatible H.264 Annex-B for Skydive's `"screen"` WebRTC track.
 pub struct H264ScreenCapturer {
     backend: Option<Box<dyn CaptureBackend>>,
     backend_name: &'static str,
     display: DisplayInfo,
     coordinate_space: DisplayCoordinateSpace,
     encoder: VideoEncoder,
+    level: VideoLevel,
     yuv_buf: YUVBuffer,
     max_width: u32,
     source_width: u32,
@@ -231,11 +236,20 @@ impl H264ScreenCapturer {
     }
 
     fn from_opened(opened: OpenedBackend, max_width: u32, fps: u32) -> Result<Self, PlatformError> {
+        Self::from_opened_at_level(opened, max_width, fps, VideoLevel::Standard)
+    }
+
+    fn from_opened_at_level(
+        opened: OpenedBackend,
+        max_width: u32,
+        fps: u32,
+        level: VideoLevel,
+    ) -> Result<Self, PlatformError> {
         let fps = fps.max(1);
         let keyframe_interval = u64::from(fps) * 2;
         let (src_w, src_h) = opened.initial_source_size;
-        let (target_width, target_height) = compute_encoded_dimensions(src_w, src_h, max_width, fps)?;
-        let encoder = build_encoder(target_width as u32, target_height as u32, fps, keyframe_interval)?;
+        let (target_width, target_height) = dimensions_at_level(src_w, src_h, max_width, fps, level)?;
+        let encoder = build_encoder(target_width as u32, target_height as u32, fps, keyframe_interval, level)?;
         let yuv_buf = YUVBuffer::new(target_width, target_height);
         let backend_name = opened.backend.backend_name();
         let pipewire_identity = opened.backend.pipewire_stream_identity();
@@ -246,6 +260,7 @@ impl H264ScreenCapturer {
             display: opened.display,
             coordinate_space: opened.coordinate_space,
             encoder,
+            level,
             yuv_buf,
             max_width,
             source_width: src_w,
@@ -384,7 +399,7 @@ impl H264ScreenCapturer {
             self.display = updated_display;
         }
 
-        let (new_target_w, new_target_h) = compute_encoded_dimensions(src_w, src_h, self.max_width, self.fps)?;
+        let (new_target_w, new_target_h) = dimensions_at_level(src_w, src_h, self.max_width, self.fps, self.level)?;
         self.source_width = src_w;
         self.source_height = src_h;
 
@@ -398,7 +413,8 @@ impl H264ScreenCapturer {
                 src_w,
                 src_h,
             );
-            self.encoder = build_encoder(new_target_w as u32, new_target_h as u32, self.fps, self.keyframe_interval)?;
+            self.encoder =
+                build_encoder(new_target_w as u32, new_target_h as u32, self.fps, self.keyframe_interval, self.level)?;
             self.yuv_buf = YUVBuffer::new(new_target_w, new_target_h);
             self.target_width = new_target_w;
             self.target_height = new_target_h;
@@ -411,8 +427,14 @@ impl H264ScreenCapturer {
         let rgba_slice: &[u8] = if frame.width == self.target_width && frame.height == self.target_height {
             &frame.rgba
         } else {
-            scaled =
-                resample_rgba_triangle(&frame.rgba, frame.width, frame.height, self.target_width, self.target_height)?;
+            scaled = resample_rgba(
+                &frame.rgba,
+                frame.width,
+                frame.height,
+                self.target_width,
+                self.target_height,
+                fast_image_resize::FilterType::Bilinear,
+            )?;
             &scaled
         };
 
@@ -428,11 +450,14 @@ impl H264ScreenCapturer {
         #[cfg(all(windows, target_arch = "x86_64"))]
         let result = if matches!(self.encoder, VideoEncoder::Nvenc { .. })
             && force
-            && !result.as_ref().is_ok_and(|(data, _)| independent_idr(data, (self.target_width, self.target_height)))
+            && !result
+                .as_ref()
+                .is_ok_and(|(data, _)| independent_idr(data, (self.target_width, self.target_height), self.level))
         {
             tracing::warn!("NVENC keyframe unavailable or incompatible, switching to OpenH264");
             let bitrate = target_bitrate_bps(self.target_width as u32, self.target_height as u32, self.fps);
-            self.encoder = software_encoder(bitrate, self.fps, self.keyframe_interval.try_into().unwrap_or(u32::MAX))?;
+            self.encoder =
+                software_encoder(bitrate, self.fps, self.keyframe_interval.try_into().unwrap_or(u32::MAX), self.level)?;
             self.encoder.encode(&self.yuv_buf, 0, true)
         } else {
             result
@@ -548,12 +573,35 @@ fn resolve_capture_target(discovery: &DisplayDiscovery, target: &CaptureTarget) 
 /// respecting `max_width` (0 disables width capping) and staying within H.264 Level 3.1
 /// (`profile-level-id=42e01f`: MaxFS <= 3,600 macroblocks, MaxMBPS <= 108,000 macroblocks/s)
 /// and OpenH264's encoder bounds.
+#[cfg(test)]
 fn compute_encoded_dimensions(
     src_w: u32,
     src_h: u32,
     max_width: u32,
     fps: u32,
 ) -> Result<(usize, usize), PlatformError> {
+    dimensions_at_level(src_w, src_h, max_width, fps, VideoLevel::Standard)
+}
+
+#[derive(Clone, Copy)]
+enum VideoLevel {
+    Standard = 31,
+    Desktop = 51,
+}
+
+fn dimensions_at_level(
+    src_w: u32,
+    src_h: u32,
+    max_width: u32,
+    fps: u32,
+    level: VideoLevel,
+) -> Result<(usize, usize), PlatformError> {
+    // Annex A per-frame, per-second and single-axis bounds. At 5.1 the
+    // encoder's 3840 x 2160 limits are tighter than the 8688 px axis bound.
+    let (max_fs, max_mbps, axis) = match level {
+        VideoLevel::Standard => (H264_LEVEL_3_1_MAX_MACROBLOCKS, H264_LEVEL_3_1_MAX_MBPS, H264_LEVEL_3_1_MAX_AXIS_PX),
+        VideoLevel::Desktop => (36_864, 983_040, 8688),
+    };
     if src_w == 0 || src_h == 0 {
         return Err(PlatformError::Capture(format!("invalid zero source frame dimensions {src_w}x{src_h}")));
     }
@@ -570,15 +618,9 @@ fn compute_encoded_dimensions(
     };
 
     let (limit_w, limit_h) = if src_w >= src_h {
-        (
-            OPENH264_MAX_LONG_EDGE.min(H264_LEVEL_3_1_MAX_AXIS_PX),
-            OPENH264_MAX_SHORT_EDGE.min(H264_LEVEL_3_1_MAX_AXIS_PX),
-        )
+        (OPENH264_MAX_LONG_EDGE.min(axis), OPENH264_MAX_SHORT_EDGE.min(axis))
     } else {
-        (
-            OPENH264_MAX_SHORT_EDGE.min(H264_LEVEL_3_1_MAX_AXIS_PX),
-            OPENH264_MAX_LONG_EDGE.min(H264_LEVEL_3_1_MAX_AXIS_PX),
-        )
+        (OPENH264_MAX_SHORT_EDGE.min(axis), OPENH264_MAX_LONG_EDGE.min(axis))
     };
     if f64::from(src_w) * scale > f64::from(limit_w) {
         scale = scale.min(f64::from(limit_w) / f64::from(src_w));
@@ -591,9 +633,7 @@ fn compute_encoded_dimensions(
     let mut target_w = round_even_clamped(f64::from(src_w) * scale, MIN_ENCODED_DIM, max_even_w);
     let mut target_h = round_even_clamped(f64::from(src_h) * scale, MIN_ENCODED_DIM, limit_h);
 
-    // Enforce H.264 Level 3.1 macroblock and macroblocks-per-second budgets so the encoded stream
-    // never exceeds Skydive's negotiated SDP `profile-level-id=42e01f`.
-    let max_mbs = H264_LEVEL_3_1_MAX_MACROBLOCKS.min(H264_LEVEL_3_1_MAX_MBPS / u64::from(fps.max(1))).max(1);
+    let max_mbs = max_fs.min(max_mbps / u64::from(fps.max(1))).max(1);
     let macroblocks = |w: u32, h: u32| u64::from(w.div_ceil(16)).saturating_mul(u64::from(h.div_ceil(16)));
 
     if macroblocks(target_w, target_h) > max_mbs {
@@ -604,7 +644,7 @@ fn compute_encoded_dimensions(
         target_w = round_even_clamped(f64::from(src_w) * scale, MIN_ENCODED_DIM, max_even_w);
         target_h = round_even_clamped(f64::from(src_h) * scale, MIN_ENCODED_DIM, limit_h);
 
-        // Step down cleanly if macroblock ceiling rounding still exceeds the Level 3.1 budget.
+        // Step down cleanly if macroblock ceiling rounding still exceeds the negotiated level budget.
         while macroblocks(target_w, target_h) > max_mbs && (target_w > MIN_ENCODED_DIM || target_h > MIN_ENCODED_DIM) {
             if target_w >= target_h && target_w > MIN_ENCODED_DIM {
                 target_w = (target_w - 2).max(MIN_ENCODED_DIM);
@@ -696,10 +736,10 @@ impl VideoEncoder {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn independent_idr(data: &[u8], size: (usize, usize)) -> bool {
+fn independent_idr(data: &[u8], size: (usize, usize), level: VideoLevel) -> bool {
     use openh264::formats::YUVSource;
     let info = inspect_annex_b_frame(data);
-    if !info.has_idr || !info.has_pps || !info.sps.is_some_and(|s| s.is_compatible_with_42e01f()) {
+    if !info.has_idr || !info.has_pps || !info.sps.is_some_and(|s| s.compatible(level)) {
         return false;
     }
     let Ok(mut decoder) = openh264::decoder::Decoder::new() else {
@@ -709,7 +749,7 @@ fn independent_idr(data: &[u8], size: (usize, usize)) -> bool {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn nvenc(width: u32, height: u32, fps: u32, period: u32, bitrate: u32) -> Option<VideoEncoder> {
+fn nvenc(width: u32, height: u32, fps: u32, period: u32, bitrate: u32, level: VideoLevel) -> Option<VideoEncoder> {
     use rusty_nvenc::{Bitrate, Config, Preset, Profile, RateControl, Tuning};
     let mut c = Config::h264(width, height);
     c.profile = Profile::H264Baseline;
@@ -726,29 +766,40 @@ fn nvenc(width: u32, height: u32, fps: u32, period: u32, bitrate: u32) -> Option
     c.output_delay = Some(0);
     let encoder = Box::new(rusty_nvenc::Encoder::new(&c).ok()?);
     let sps = inspect_annex_b_frame(&encoder.parameter_sets().ok()?).sps?;
-    if !sps.is_compatible_with_42e01f() {
+    if !sps.compatible(level) {
         return None;
     }
     Some(VideoEncoder::Nvenc { encoder, uv: vec![0; width as usize * height as usize / 2] })
 }
 
-fn build_encoder(width: u32, height: u32, fps: u32, keyframe_interval: u64) -> Result<VideoEncoder, PlatformError> {
+fn build_encoder(
+    width: u32,
+    height: u32,
+    fps: u32,
+    keyframe_interval: u64,
+    level: VideoLevel,
+) -> Result<VideoEncoder, PlatformError> {
     let bitrate = target_bitrate_bps(width, height, fps);
     let intra_period = u32::try_from(keyframe_interval).unwrap_or(u32::MAX);
 
     #[cfg(all(windows, target_arch = "x86_64"))]
-    if let Some(encoder) = nvenc(width, height, fps, intra_period, bitrate) {
+    if let Some(encoder) = nvenc(width, height, fps, intra_period, bitrate, level) {
         tracing::info!("H.264 encoder: NVENC");
         return Ok(encoder);
     }
-    software_encoder(bitrate, fps, intra_period)
+    software_encoder(bitrate, fps, intra_period, level)
 }
 
-fn software_encoder(bitrate: u32, fps: u32, intra_period: u32) -> Result<VideoEncoder, PlatformError> {
+fn software_encoder(
+    bitrate: u32,
+    fps: u32,
+    intra_period: u32,
+    level: VideoLevel,
+) -> Result<VideoEncoder, PlatformError> {
     tracing::info!("H.264 encoder: OpenH264");
     // CameraVideoRealTime permits `scene_change_detect(false)` (OpenH264 forces scene-change IDRs
     // on in ScreenContentRealTime), giving a strictly deterministic IDR cadence (0, N, 2N, ...)
-    // alongside Baseline profile + Level 3.1 compatible with Skydive's SDP `profile-level-id=42e01f`.
+    // alongside Baseline profile + the negotiated H.264 level.
     let cfg = EncoderConfig::new()
         .bitrate(BitRate::from_bps(bitrate))
         .max_frame_rate(FrameRate::from_hz(fps.max(1) as f32))
@@ -756,7 +807,10 @@ fn software_encoder(bitrate: u32, fps: u32, intra_period: u32) -> Result<VideoEn
         .usage_type(UsageType::CameraVideoRealTime)
         .rate_control_mode(RateControlMode::Quality)
         .profile(Profile::Baseline)
-        .level(Level::Level_3_1)
+        .level(match level {
+            VideoLevel::Standard => Level::Level_3_1,
+            VideoLevel::Desktop => Level::Level_5_1,
+        })
         .sps_pps_strategy(SpsPpsStrategy::ConstantId)
         .adaptive_quantization(false)
         .background_detection(false)
@@ -786,14 +840,18 @@ fn validate_rgba_frame(width: usize, height: usize, rgba: &[u8]) -> Result<(), P
     Ok(())
 }
 
-/// Resamples an RGBA8 buffer from `src_w x src_h` to `dst_w x dst_h` using a separable
-/// bilinear/triangle filter. Returns `PlatformError::Capture` on invalid dimensions or buffer size.
-fn resample_rgba_triangle(
+#[cfg(test)]
+fn resample_rgba_triangle(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Result<Vec<u8>, PlatformError> {
+    resample_rgba(src, sw, sh, dw, dh, fast_image_resize::FilterType::Bilinear)
+}
+
+fn resample_rgba(
     src: &[u8],
     src_w: usize,
     src_h: usize,
     dst_w: usize,
     dst_h: usize,
+    filter: fast_image_resize::FilterType,
 ) -> Result<Vec<u8>, PlatformError> {
     validate_rgba_frame(src_w, src_h, src)?;
     if dst_w == 0 || dst_h == 0 {
@@ -804,7 +862,7 @@ fn resample_rgba_triangle(
     }
 
     use fast_image_resize::{
-        FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+        PixelType, ResizeAlg, ResizeOptions, Resizer,
         images::{Image, ImageRef},
     };
 
@@ -817,7 +875,7 @@ fn resample_rgba_triangle(
         .map_err(|err| PlatformError::Capture(err.to_string()))?;
     let mut dst = Image::new(dimension(dst_w)?, dimension(dst_h)?, PixelType::U8x4);
     // Desktop alpha can be undefined. Filter RGB independently before converting to I420.
-    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)).use_alpha(false);
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter)).use_alpha(false);
     Resizer::new().resize(&src, &mut dst, &options).map_err(|err| PlatformError::Capture(err.to_string()))?;
     Ok(dst.into_vec())
 }
@@ -2850,10 +2908,10 @@ mod tests {
         let mut cap = capturer_for_generations([1, 1]);
         let key = cap.capture_and_encode().unwrap();
         let delta = cap.capture_and_encode().unwrap();
-        assert!(independent_idr(&key.annex_b, (320, 180)));
-        assert!(!independent_idr(&key.annex_b, (640, 360)));
-        assert!(!independent_idr(&delta.annex_b, (320, 180)));
-        assert!(!independent_idr(&[], (320, 180)));
+        assert!(independent_idr(&key.annex_b, (320, 180), VideoLevel::Standard));
+        assert!(!independent_idr(&key.annex_b, (640, 360), VideoLevel::Standard));
+        assert!(!independent_idr(&delta.annex_b, (320, 180), VideoLevel::Standard));
+        assert!(!independent_idr(&[], (320, 180), VideoLevel::Standard));
     }
 
     #[test]
