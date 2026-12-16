@@ -78,6 +78,21 @@ Dry runs check the same target format as real input. The activity panel
 shows a short reason when a pointer action fails. Ink events appear as
 “Markierung” and do not move the Windows cursor.
 
+## Answers and screenshots
+
+Ask for a visible answer to see the latest text annotation below the bar.
+Use “Kopieren” to copy the full answer or “Ausblenden” to hide the card.
+Open the arrow and select “Markierungen” for the scrollable list, newest first.
+Drawings appear separately with dots at text anchors. Clearing annotations
+or starting a new session clears these cards.
+
+Inspect reads the live video and does not create a file. With control enabled,
+ask for a specific region, a destination and verification of the saved file.
+Win+Shift+S opens Snipping Tool and still requires a selection. A successful
+keystroke does not confirm that Windows saved a file. Test mode blocks input.
+For a manual screenshot of **all** monitors, including any you are not sharing,
+press Win+Print Screen yourself.
+
 ## Measurements
 
 Run `cargo run --release --locked -p opendyv-platform --example frame_cost` on a non-sensitive desktop. It captures the primary display locally and prints summary statistics. Each setting uses one warm-up frame and four seconds worth of frames. No network or model is involved.

@@ -15,7 +15,6 @@ use opendyv_protocol::{CommandPoint, MAX_EVENT_BYTES};
 use crate::runner::RunOptions;
 use session::Session;
 
-const MAX_PREVIEW_LABEL_BYTES: usize = 1024;
 const PROMPT_ID: &str = "launcher_prompt";
 
 struct PromptBuffer<'a>(&'a mut String);
@@ -54,6 +53,8 @@ struct OpenDyvGui {
     devices: Vec<(String, String)>,
     expanded: bool,
     annotations: bool,
+    answer_open: bool,
+    reveal_latest: bool,
     level: f32,
     height: f32,
     had_error: bool,
@@ -79,6 +80,8 @@ impl OpenDyvGui {
             devices: vec![],
             expanded: false,
             annotations: false,
+            answer_open: false,
+            reveal_latest: false,
             level: 0.,
             height: COMPACT,
             had_error: false,
@@ -101,6 +104,63 @@ impl OpenDyvGui {
         }
     }
 
+    fn refresh_annotations(&mut self) {
+        let Some((revision, items)) = self.session.overlay.snapshot_since(self.revision) else { return };
+        let added = revision.wrapping_sub(self.revision) as usize;
+        if items.iter().rev().take(added).any(|item| matches!(item, OverlayDrawable::Label { .. })) {
+            self.answer_open = !self.expanded;
+            self.reveal_latest = true;
+            self.annotations = true;
+        } else if !items.iter().any(|item| matches!(item, OverlayDrawable::Label { .. })) {
+            self.answer_open = false;
+        }
+        self.revision = revision;
+        self.drawables = items;
+    }
+
+    fn answers(&mut self, ui: &mut egui::Ui, compact: bool) {
+        use egui::{Color32, RichText};
+        let mut scroll = egui::ScrollArea::vertical().id_salt(("answers", compact)).auto_shrink([false, false]);
+        if std::mem::take(&mut self.reveal_latest) {
+            scroll = scroll.vertical_scroll_offset(0.);
+        }
+        scroll.show(ui, |ui| {
+            for item in self.drawables.iter().rev() {
+                let OverlayDrawable::Label { text, .. } = item else { continue };
+                egui::Frame::NONE.fill(Color32::from_rgb(29, 36, 51)).corner_radius(12).inner_margin(10).show(
+                    ui,
+                    |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Skydive").strong().color(Color32::from_rgb(100, 227, 198)));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if compact && ui.small_button("Ausblenden").clicked() {
+                                    self.answer_open = false;
+                                }
+                                if ui.small_button("Kopieren").clicked() {
+                                    ui.ctx().copy_text(text.clone());
+                                }
+                            });
+                        });
+                        ui.add_space(3.);
+                        ui.add(
+                            egui::Label::new(RichText::new(text).size(16.).color(Color32::WHITE))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    },
+                );
+                if compact {
+                    break;
+                }
+                ui.add_space(4.);
+            }
+            if !compact && self.drawables.iter().any(|d| !matches!(d, OverlayDrawable::Label { .. })) {
+                self.canvas(ui);
+            }
+        });
+    }
+
     fn preview(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.add_enabled(self.ready(), egui::Button::new("Löschen").small()).clicked() {
@@ -108,12 +168,16 @@ impl OpenDyvGui {
                     self.session.submit(ui.ctx(), Some("/clear"), resolve_credentials()).err().map(|e| e.to_string());
             }
         });
-        if let Some((revision, items)) = self.session.overlay.snapshot_since(self.revision) {
-            self.revision = revision;
-            self.drawables = items;
-            ui.ctx().request_repaint();
+        if self.drawables.is_empty() {
+            ui.weak("Hier erscheinen Antworten und Zeichnungen.");
+        } else {
+            self.answers(ui, false);
         }
-        let (area, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::hover());
+    }
+
+    fn canvas(&mut self, ui: &mut egui::Ui) {
+        let (area, painter) =
+            ui.allocate_painter(egui::vec2(ui.available_width(), ui.available_width() * 0.5), egui::Sense::hover());
         painter.rect_filled(area.rect, 6, egui::Color32::from_rgb(10, 13, 19));
         if let Some((display, _)) = self.session.view.target {
             let counts = paint_annotations(&painter, area.rect.shrink(6.0), display, &self.drawables);
@@ -325,6 +389,7 @@ impl OpenDyvGui {
         ));
         if more.clicked() && !confirm {
             self.expanded = !self.expanded;
+            self.reveal_latest = self.expanded;
         }
         let close = hit("close", 436., 32., "OpenDyv schließen");
         if close.hovered() {
@@ -669,19 +734,13 @@ fn paint_annotations(
                     egui::Shape::line(projected, pen)
                 }
             }
-            OverlayDrawable::Label { at, text, color: value, .. } => {
-                let color = color(value);
-                let galley = painter.layout_no_wrap(
-                    text[..text.floor_char_boundary(MAX_PREVIEW_LABEL_BYTES)].to_owned(),
-                    egui::FontId::proportional(13.0),
-                    color,
-                );
-                egui::Shape::galley(point(at, normalized(at)), galley, color)
+            OverlayDrawable::Label { at, color: value, .. } => {
+                egui::Shape::circle_filled(point(at, normalized(at)), 3., color(value))
             }
         };
         let extent = shape.visual_bounding_rect();
         if !extent.is_positive()
-            || matches!(&shape, egui::Shape::Text(t) if t.fallback_color == egui::Color32::TRANSPARENT)
+            || matches!(&shape, egui::Shape::Circle(c) if c.fill == egui::Color32::TRANSPARENT && c.stroke.is_empty())
         {
             counts.invisible += 1;
             continue;
@@ -704,6 +763,7 @@ fn paint_annotations(
 }
 
 const WIDTH: f32 = 478.;
+const ANSWER: f32 = 210.;
 const COMPACT: f32 = 66.;
 const EXPANDED: f32 = 396.;
 
@@ -727,6 +787,7 @@ impl eframe::App for OpenDyvGui {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.session.poll(ctx);
+        self.refresh_annotations();
         #[cfg(windows)]
         if let Some(keys) = &self.shortcuts {
             if keys.take_stop() {
@@ -744,7 +805,16 @@ impl eframe::App for OpenDyvGui {
             self.expanded = true;
         }
         self.had_error = failed;
-        let h = if self.expanded || self.session.view.confirmation.is_some() { EXPANDED } else { COMPACT };
+        if self.expanded {
+            self.answer_open = false;
+        }
+        let h = if self.expanded || self.session.view.confirmation.is_some() {
+            EXPANDED
+        } else if self.answer_open {
+            ANSWER
+        } else {
+            COMPACT
+        };
         if h != self.height {
             #[cfg(windows)]
             if h == EXPANDED && !self.session.active() {
@@ -772,7 +842,9 @@ impl eframe::App for OpenDyvGui {
             )
             .show(ui, |ui| {
                 self.bar(ui);
-                if self.height == EXPANDED {
+                if self.height == ANSWER {
+                    self.answers(ui, true);
+                } else if self.height == EXPANDED {
                     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(8., 5.);
                         self.controls(ui);
@@ -964,9 +1036,8 @@ mod tests {
         assert!(matches!(items.as_slice(), [OverlayDrawable::Label { at, text, .. }]
             if *at == CommandPoint { x: 10.0, y: 20.0 } && text == "test"));
         let shapes = render(&state);
-        let [Shape::Text(label)] = shapes.as_slice() else { panic!("expected text ink") };
-        assert_eq!(label.galley.text(), "test");
-        assert_eq!(label.pos, pos2(15.0, 80.0));
+        let [Shape::Circle(label)] = shapes.as_slice() else { panic!("expected text ink") };
+        assert_eq!(label.center, pos2(15.0, 80.0));
 
         let result = execute(
             &executor,
@@ -982,10 +1053,9 @@ mod tests {
             matches!(&items[1], OverlayDrawable::Label {id: Some(id), color, ..} if id == "sample" && color == "#0f0")
         );
         let shapes = render(&state);
-        let [_, Shape::Text(label)] = shapes.as_slice() else { panic!("expected second label") };
-        assert_eq!(label.galley.text(), "second");
-        assert_eq!(label.pos, pos2(60.0, 145.0));
-        assert_eq!(label.fallback_color, Color32::GREEN);
+        let [_, Shape::Circle(label)] = shapes.as_slice() else { panic!("expected second label") };
+        assert_eq!(label.center, pos2(60.0, 145.0));
+        assert_eq!(label.fill, Color32::GREEN);
 
         let result = execute(&executor, json!({"type":"annotations.clear"})).await;
         assert!(result.ok);
@@ -1100,8 +1170,9 @@ mod tests {
         let rejected = execute(&executor, json!({"type":"ink","tool":"text1","text":private})).await;
         assert!(!rejected.ok);
         assert!(!rejected.error.unwrap().contains(private));
+        app.refresh_annotations();
         let shapes = render(&app.session.overlay);
-        let [Shape::Path(crossing), Shape::Text(_)] = shapes.as_slice() else {
+        let [Shape::Path(crossing), Shape::Circle(_)] = shapes.as_slice() else {
             panic!("expected clipped stroke and label")
         };
         assert_eq!(crossing.points, [pos2(0.0, 120.0), pos2(220.0, 120.0)]);
@@ -1220,9 +1291,9 @@ mod tests {
             state.apply_command(&serde_json::from_value(command).unwrap());
         }
         let shapes = render(&state);
-        let [Shape::Text(x), Shape::Text(y)] = shapes.as_slice() else { panic!("expected two labels") };
-        assert_eq!(x.pos, pos2(110.0, 90.0));
-        assert_eq!(y.pos, pos2(30.0, 120.0));
+        let [Shape::Circle(x), Shape::Circle(y)] = shapes.as_slice() else { panic!("expected two labels") };
+        assert_eq!(x.center, pos2(110.0, 90.0));
+        assert_eq!(y.center, pos2(30.0, 120.0));
     }
 
     #[test]
@@ -1254,7 +1325,7 @@ mod tests {
             Shape::Path(line),
             Shape::Path(path),
             Shape::Path(ink),
-            Shape::Text(label),
+            Shape::Circle(label),
         ] = shapes.as_slice()
         else {
             panic!("unexpected shapes: {shapes:?}")
@@ -1278,9 +1349,8 @@ mod tests {
         assert_eq!(ink.points, [pos2(20.0, 90.0), pos2(35.0, 100.0)]);
         assert_eq!(ink.stroke.color, ColorMode::Solid(Color32::RED));
         assert_eq!(ink.stroke.width, 5.0);
-        assert_eq!(label.pos, pos2(60.0, 145.0));
-        assert_eq!(label.galley.text(), "Example");
-        assert_eq!(label.fallback_color, Color32::WHITE);
+        assert_eq!(label.center, pos2(60.0, 145.0));
+        assert_eq!(label.fill, Color32::WHITE);
         state.apply_command(&serde_json::from_value(json!({"type":"annotations.clear"})).unwrap());
         assert!(render(&state).is_empty());
     }
@@ -1306,14 +1376,40 @@ mod tests {
     }
 
     #[test]
-    fn limits_label_layout_on_a_character_boundary() {
-        let state = OverlayState::new();
-        let mut label = CommandBody::empty(CommandKind::Label);
-        label.text = Some("abc".repeat(MAX_PREVIEW_LABEL_BYTES / 3) + "é");
-        state.apply_command(&label);
-        let shapes = render(&state);
-        let [Shape::Text(label)] = shapes.as_slice() else { panic!("expected a label") };
-        assert_eq!(label.galley.text(), "abc".repeat(MAX_PREVIEW_LABEL_BYTES / 3));
+    fn answers_wrap_without_colliding_at_the_same_anchor() {
+        let (ctx, mut app) = launcher();
+        let long = "Antwort mit Umlauten äöü ".repeat(55);
+        for text in [&long[..], "23 + 19 = 42"] {
+            let cmd = json!({"type":"ink","tool":"text1","points":[[1760,550]],"text":text});
+            app.session.overlay.apply_command(&serde_json::from_value(cmd).unwrap());
+        }
+        app.refresh_annotations();
+        assert!(app.answer_open && app.annotations);
+        let render_answers = |app: &mut OpenDyvGui, compact| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 160.))),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| app.answers(ui, compact))
+                .shapes
+                .into_iter()
+                .filter_map(|s| {
+                    let Shape::Text(t) = s.shape else { return None };
+                    (t.galley.text() == long || t.galley.text() == "23 + 19 = 42").then(|| t.visual_bounding_rect())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(render_answers(&mut app, true).len(), 1);
+        let cards = render_answers(&mut app, false);
+        assert_eq!(cards.len(), 2);
+        assert!(cards[0].bottom() < cards[1].top());
+        assert!(cards[1].right() <= 420. && cards[1].height() > 160.);
+        app.answer_open = false;
+        app.refresh_annotations();
+        assert!(!app.answer_open);
+        app.session.overlay.clear();
+        app.refresh_annotations();
+        assert!(app.drawables.is_empty() && !app.answer_open);
     }
 
     #[test]

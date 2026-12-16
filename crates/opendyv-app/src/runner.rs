@@ -4083,7 +4083,21 @@ pub async fn run_with_hooks(
     let executor = executor.with_reading_lens(lens.clone());
     let cfg = SessionConfig {
         #[cfg(windows)]
-        context: lens.as_ref().map(|l| l.context()),
+        context: if hooks.is_some() && !opts.no_video {
+            let mut context = String::from("This is Windows. Use ink text1 for visible answers to questions. Inspect reads the shared video and never saves an image.");
+            if !opts.dry_run {
+                context.push_str(" When asked to save a screenshot, Win+Shift+S only opens Snipping Tool. Complete the selection within the requested shared area, then save the capture and verify the file before reporting success. Do not include unshared monitors.");
+            } else {
+                context.push_str(" This is a dry run. Mouse and keyboard commands are simulated and cannot save screenshots.");
+            }
+            if let Some(lens) = &lens {
+                context.push(' ');
+                context.push_str(&lens.context());
+            }
+            Some(context)
+        } else {
+            None
+        },
         signaling_url: target.signaling_url,
         peer,
         model: target.model,
