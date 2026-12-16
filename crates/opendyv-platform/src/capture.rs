@@ -1009,6 +1009,7 @@ mod xcap_backend {
             coordinate_space,
             physical_sizes: BTreeMap::new(),
             geometry_authoritative: true,
+            wayland_hidpi_geometry_authoritative: false,
         };
         let require_name_match = !cfg!(target_os = "macos");
         let selected = resolve_capture_target(&discovery, target, require_name_match)?;
