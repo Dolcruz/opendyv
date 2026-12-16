@@ -955,6 +955,7 @@ fn is_input_command(kind: &CommandKind) -> bool {
 /// synchronously, on a Tokio `MultiThread` runtime it joins via `block_in_place`, and on a Tokio
 /// `CurrentThread` runtime it signals shutdown without blocking the runtime's sole thread.
 pub struct DesktopCommandExecutor {
+    video_frame: Option<(u32, u32)>,
     config: ExecutorConfig,
     backend: InputBackendKind,
     worker: Option<InputWorker>,
@@ -1057,6 +1058,7 @@ impl DesktopCommandExecutor {
         };
 
         Ok(Self {
+            video_frame: None,
             config,
             backend,
             worker,
@@ -1064,6 +1066,13 @@ impl DesktopCommandExecutor {
             perfuncted,
             overlay,
         })
+    }
+
+    /// Bind incoming absolute pointer pixels to the encoder's coordinate space.
+    /// Local commands and sessions without video keep native display units.
+    pub fn with_video_frame(mut self, width: u32, height: u32) -> Self {
+        self.video_frame = Some((width, height));
+        self
     }
 
     pub fn backend(&self) -> InputBackendKind {
@@ -1281,6 +1290,11 @@ impl DesktopCommandExecutor {
             )));
         }
 
+        let mut input = cmd.clone();
+        if let Some(size) = self.video_frame {
+            normalize_frame_targets(&mut input, size)?;
+        }
+        let cmd = &input;
         if self.config.dry_run || self.backend == InputBackendKind::DryRun {
             if cmd.kind == CommandKind::Move || (cmd.kind == CommandKind::Click && has_pointer_target(cmd)) {
                 pointer_axes(cmd)?;
@@ -1312,7 +1326,7 @@ impl DesktopCommandExecutor {
         worker.send(WorkerRequest::Execute {
             teardown_epoch,
             cancellation: cancellation.cloned(),
-            cmd: Box::new(cmd.clone()),
+            cmd: Box::new(input),
             reply: reply_tx,
         })?;
         tokio::select! {
@@ -1806,6 +1820,34 @@ fn resolve_move_target(
     Ok((x, y, coord))
 }
 
+// The input driver already maps unit coordinates to the signed desktop rectangle.
+// Normalize frame pixels once, before either dry-run validation or native input.
+fn normalize_frame_targets(cmd: &mut CommandBody, (width, height): (u32, u32)) -> Result<(), PlatformError> {
+    if !matches!(cmd.kind, CommandKind::Move | CommandKind::Click | CommandKind::Drag) {
+        return Ok(());
+    }
+    let normalize = |x: &mut f64, y: &mut f64| -> Result<(), PlatformError> {
+        if (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y) {
+            return Ok(());
+        }
+        if width == 0 || height == 0 || !(0.0..=width as f64).contains(x) || !(0.0..=height as f64).contains(y) {
+            return Err(PlatformError::Input("pointer outside video frame".into()));
+        }
+        *x /= width as f64;
+        *y /= height as f64;
+        Ok(())
+    };
+    if cmd.relative != Some(true)
+        && let (Some(x), Some(y)) = (&mut cmd.x, &mut cmd.y)
+    {
+        normalize(x, y)?;
+    }
+    for point in [&mut cmd.at, &mut cmd.from, &mut cmd.to].into_iter().flatten() {
+        normalize(&mut point.x, &mut point.y)?;
+    }
+    Ok(())
+}
+
 fn has_pointer_target(cmd: &CommandBody) -> bool {
     cmd.x.is_some() || cmd.y.is_some() || cmd.at.is_some() || cmd.to.is_some()
 }
@@ -2175,6 +2217,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn session_pixels_follow_video_scale_without_changing_unit_or_relative_input() {
+        use opendyv_protocol::CommandPoint;
+        let (exec, state, _) = mock_executor_with_bounds(false, false);
+        let exec = exec.with_video_frame(960, 540);
+        let mut cmd = CommandBody::empty(CommandKind::Move);
+        cmd.x = Some(480.);
+        cmd.y = Some(539.);
+        assert!(exec.execute("bottom", &cmd).await.ok);
+        cmd.x = Some(0.5);
+        cmd.y = Some(0.5);
+        assert!(exec.execute("unit", &cmd).await.ok);
+        let mut click = CommandBody::empty(CommandKind::Click);
+        click.at = Some(CommandPoint { x: 960., y: 540. });
+        assert!(exec.execute("corner", &click).await.ok);
+        click.at.as_mut().unwrap().x = 961.;
+        assert!(!exec.execute("outside", &click).await.ok);
+        let mut drag = CommandBody::empty(CommandKind::Drag);
+        drag.from = Some(CommandPoint { x: 120., y: 90. });
+        drag.to = Some(CommandPoint { x: 720., y: 450. });
+        assert!(exec.execute("drag", &drag).await.ok);
+        let moves: Vec<_> = state.lock().unwrap().events.iter().filter_map(|e| match e {
+            DriverEvent::Move { x, y, .. } => Some((*x, *y)),
+            _ => None,
+        }).collect();
+        assert_eq!(moves, [(1060, 1128), (1060, 590), (2019, 1129), (340, 230), (1540, 950)]);
+        cmd.relative = Some(true);
+        cmd.x = Some(-25.);
+        cmd.y = Some(40.);
+        normalize_frame_targets(&mut cmd, (960, 540)).unwrap();
+        assert_eq!((cmd.x, cmd.y), (Some(-25.), Some(40.)));
     }
 
     fn test_display() -> DisplayInfo {

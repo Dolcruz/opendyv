@@ -277,7 +277,9 @@ impl EventLoopConfig {
             Some("malformed_drawing") => " (malformed drawing)",
             _ if !result.ok && matches!(kind, CommandKind::Move | CommandKind::Click | CommandKind::Drag) => {
                 let err = result.error.as_deref().unwrap_or_default();
-                if err.contains("Target outside connected monitors") {
+                if err.contains("outside video frame") {
+                    " · Außerhalb des Bildes"
+                } else if err.contains("Target outside connected monitors") {
                     " · Monitorlücke"
                 } else if err.contains("Cursor target was clipped") {
                     " · Ziel verfehlt"
@@ -437,6 +439,7 @@ impl CommandRunner for DesktopCommandExecutor {
 }
 
 trait ScreenCapturer {
+    fn dimensions(&self) -> (u32, u32);
     fn frame(&mut self, cancel: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError>;
     fn stop(&mut self);
 }
@@ -474,6 +477,10 @@ impl SessionCapture {
 }
 
 impl ScreenCapturer for SessionCapture {
+    fn dimensions(&self) -> (u32, u32) {
+        self.video.dimensions()
+    }
+
     fn frame(&mut self, cancel: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError> {
         let frame = self.video.capture_and_encode_cancellable(Some(cancel))?;
         Self::check_display(&self.display, self.video.display())?;
@@ -488,6 +495,7 @@ impl ScreenCapturer for SessionCapture {
 type CaptureJoin = Arc<Mutex<Option<JoinHandle<Result<()>>>>>;
 
 struct CaptureHandle {
+    dimensions: (u32, u32),
     cancel: Arc<AtomicBool>,
     wake: std::sync::mpsc::Sender<()>,
     finished: watch::Receiver<()>,
@@ -499,7 +507,7 @@ impl CaptureHandle {
         interval: Duration,
         frame_tx: mpsc::Sender<EncodedVideoFrame>,
         open: impl FnOnce(&AtomicBool) -> Result<C, PlatformError> + Send + 'static,
-    ) -> Result<(Self, oneshot::Receiver<()>)> {
+    ) -> Result<(Self, oneshot::Receiver<(u32, u32)>)> {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
         let (wake, wake_rx) = std::sync::mpsc::channel();
@@ -514,7 +522,7 @@ impl CaptureHandle {
                 let mut capture =
                     open(&flag).context("cannot start screen capture, check permissions or use --no-video")?;
                 let mut result = Ok(());
-                if ready_tx.send(()).is_ok() && wake_rx.recv().is_ok() {
+                if ready_tx.send(capture.dimensions()).is_ok() && wake_rx.recv().is_ok() {
                     while !flag.load(Ordering::Acquire) {
                         let tick = Instant::now();
                         let frame = capture.frame(&flag);
@@ -541,7 +549,7 @@ impl CaptureHandle {
                 result
             })
             .context("failed to spawn screen capture worker, retry with --no-video")?;
-        Ok((Self { cancel, wake, finished, join: Arc::new(Mutex::new(Some(handle))) }, ready))
+        Ok((Self { dimensions: (0, 0), cancel, wake, finished, join: Arc::new(Mutex::new(Some(handle))) }, ready))
     }
 
     fn start(&self) {
@@ -597,16 +605,19 @@ async fn connect_with_capture<S, C: ScreenCapturer, F: Future<Output = ()>>(
         drop(frame_tx);
         None
     } else {
-        let (worker, ready) = CaptureHandle::spawn(interval, frame_tx, open)?;
+        let (mut worker, ready) = CaptureHandle::spawn(interval, frame_tx, open)?;
         tokio::select! {
             biased;
             _ = &mut shutdown => {
                 let _ = worker.stop_and_join().await;
                 return Ok(None);
             }
-            result = ready => if result.is_err() {
-                worker.stop_and_join().await?;
-                bail!("screen capture exited before startup");
+            result = ready => match result {
+                Ok(size) => worker.dimensions = size,
+                Err(_) => {
+                    worker.stop_and_join().await?;
+                    bail!("screen capture exited before startup");
+                }
             },
         }
         Some(worker)
@@ -4093,6 +4104,16 @@ pub async fn run_with_hooks(
             return other.map(|_| ());
         }
     };
+    #[cfg(windows)]
+    let executor = if let Some(worker) = &capture {
+        let (width, height) = worker.dimensions;
+        if let Some(hooks) = &hooks {
+            (hooks.observe)(SessionEvent::Target { width, height, backend: executor.backend() });
+        }
+        executor.with_video_frame(width, height)
+    } else {
+        executor
+    };
     let startup_timing = session.startup_timing.clone();
     println!("Connected to Skydive session {}", creds.redact(&session.session_id));
     let redactor = TokenRedactor(Some(creds));
@@ -4685,6 +4706,11 @@ pub(crate) mod tests {
     }
 
     impl ScreenCapturer for ProbeCapture {
+        fn dimensions(&self) -> (u32, u32) {
+            let frame = gray_keyframe();
+            (frame.width, frame.height)
+        }
+
         fn frame(&mut self, _: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError> {
             if self.fail {
                 return Err(PlatformError::Capture("portal closed".into()));

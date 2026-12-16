@@ -48,6 +48,12 @@ On `invalid_event` the launcher shows the last successful DataChannel send, incl
 
 ## Pointer targets
 
+In Windows video sessions, absolute pixel targets refer to the encoded video.
+The client maps them to the shared desktop, including negative monitor origins.
+Targets outside the frame are rejected. The outer edge maps to the last desktop
+pixel. Unit coordinates and relative movement retain their original semantics.
+Local CLI input and sessions without video continue to use native display units.
+
 Move and click commands accept either separate axes or a point in `at` or `to`.
 Dry runs check the same target format as real input. The activity panel
 shows a short reason when a pointer action fails. Ink events appear as
