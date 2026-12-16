@@ -13,6 +13,8 @@ use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo};
 
 #[cfg(target_os = "linux")]
 mod wayland_pipewire;
+#[cfg(windows)]
+mod windows_dxgi;
 
 const MIN_ENCODED_DIM: u32 = 16;
 const OPENH264_MAX_LONG_EDGE: u32 = 3840;
@@ -120,6 +122,9 @@ trait CaptureBackend: Send {
 
 #[cfg(target_os = "windows")]
 trait CaptureBackend {
+    fn capture_if_changed(&mut self, cancel: Option<&AtomicBool>) -> Result<Option<CapturedFrame>, PlatformError> {
+        self.capture_rgba(cancel).map(Some)
+    }
     fn backend_name(&self) -> &'static str;
     fn capture_rgba(&mut self, _cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError>;
     fn stop(&mut self);
@@ -152,7 +157,7 @@ pub struct H264ScreenCapturer {
     backend_name: &'static str,
     display: DisplayInfo,
     coordinate_space: DisplayCoordinateSpace,
-    encoder: Encoder,
+    encoder: VideoEncoder,
     yuv_buf: YUVBuffer,
     max_width: u32,
     source_width: u32,
@@ -256,8 +261,16 @@ impl H264ScreenCapturer {
         })
     }
 
-    /// Returns the name of the active capture backend (e.g. `"wayland-pipewire"`, `"x11-shm"`,
-    /// `"x11-getimage"`, `"xcap"`).
+    /// The encoder actually producing frames, including software fallback.
+    pub fn encoder_name(&self) -> &'static str {
+        match &self.encoder {
+            VideoEncoder::Software(_) => "OpenH264",
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            VideoEncoder::Nvenc { .. } => "NVENC",
+        }
+    }
+
+    /// Name of the active screen capture backend.
     pub fn backend_name(&self) -> &'static str {
         self.backend.as_deref().map_or(self.backend_name, CaptureBackend::backend_name)
     }
@@ -334,7 +347,6 @@ impl H264ScreenCapturer {
     }
 
     pub fn request_keyframe(&mut self) {
-        self.encoder.force_intra_frame();
         self.frames_since_reinit = 0;
     }
 
@@ -348,6 +360,13 @@ impl H264ScreenCapturer {
                 .backend
                 .as_mut()
                 .ok_or_else(|| PlatformError::Capture("screen capture has been stopped".into()))?;
+            #[cfg(windows)]
+            let frame = match backend.capture_if_changed(cancel)? {
+                Some(frame) => frame,
+                None if self.encoded_generation.is_some() => return self.encode_current(captured_at),
+                None => backend.capture_rgba(cancel)?,
+            };
+            #[cfg(not(windows))]
             let frame = backend.capture_rgba(cancel)?;
             self.backend_name = backend.backend_name();
             frame
@@ -397,24 +416,26 @@ impl H264ScreenCapturer {
 
         self.yuv_buf.read_rgba8(RgbaSliceU8::new(rgba_slice, (self.target_width, self.target_height)));
 
-        // Frame 0 after encoder creation/reinit naturally initializes the encoder as an IDR with
-        // SPS/PPS. Force subsequent IDR keyframes on the exact keyframe_interval cadence.
-        if self.frames_since_reinit > 0 && self.frames_since_reinit.is_multiple_of(self.keyframe_interval) {
-            self.encoder.force_intra_frame();
-        }
-
-        let bitstream = self.encoder.encode(&self.yuv_buf).map_err(|e| PlatformError::Encode(e.to_string()))?;
-        let frame_type = bitstream.frame_type();
-        let bytes = bitstream.to_vec();
-        if bytes.is_empty() || matches!(frame_type, FrameType::Invalid | FrameType::Skip) {
-            return Err(PlatformError::Encode(format!(
-                "OpenH264 produced no decodable frame (type={frame_type:?}, bytes={})",
-                bytes.len()
-            )));
-        }
-
-        let is_keyframe = matches!(frame_type, FrameType::IDR | FrameType::I);
         self.encoded_generation = Some(frame.generation);
+        self.encode_current(captured_at)
+    }
+
+    fn encode_current(&mut self, captured_at: Instant) -> Result<EncodedVideoFrame, PlatformError> {
+        let force = self.frames_since_reinit.is_multiple_of(self.keyframe_interval);
+        let result = self.encoder.encode(&self.yuv_buf, self.frame_index, force);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let result = if matches!(self.encoder, VideoEncoder::Nvenc { .. })
+            && force
+            && !result.as_ref().is_ok_and(|(data, _)| independent_idr(data, (self.target_width, self.target_height)))
+        {
+            tracing::warn!("NVENC keyframe unavailable or incompatible, switching to OpenH264");
+            let bitrate = target_bitrate_bps(self.target_width as u32, self.target_height as u32, self.fps);
+            self.encoder = software_encoder(bitrate, self.fps, self.keyframe_interval.try_into().unwrap_or(u32::MAX))?;
+            self.encoder.encode(&self.yuv_buf, 0, true)
+        } else {
+            result
+        };
+        let (bytes, is_keyframe) = result?;
         self.frame_index += 1;
         self.frames_since_reinit += 1;
 
@@ -615,10 +636,114 @@ fn target_bitrate_bps(width: u32, height: u32, fps: u32) -> u32 {
     raw.clamp(f64::from(MIN_TARGET_BITRATE_BPS), f64::from(MAX_TARGET_BITRATE_BPS)) as u32
 }
 
-fn build_encoder(width: u32, height: u32, fps: u32, keyframe_interval: u64) -> Result<Encoder, PlatformError> {
+enum VideoEncoder {
+    Software(Encoder),
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    Nvenc {
+        encoder: Box<rusty_nvenc::Encoder>,
+        uv: Vec<u8>,
+    },
+}
+
+impl VideoEncoder {
+    fn encode(&mut self, yuv: &YUVBuffer, index: u64, force: bool) -> Result<(Vec<u8>, bool), PlatformError> {
+        match self {
+            Self::Software(encoder) => {
+                if index != 0 && force {
+                    encoder.force_intra_frame();
+                }
+                let bitstream = encoder.encode(yuv).map_err(|e| PlatformError::Encode(e.to_string()))?;
+                let frame_type = bitstream.frame_type();
+                let bytes = bitstream.to_vec();
+                if bytes.is_empty() || matches!(frame_type, FrameType::Invalid | FrameType::Skip) {
+                    return Err(PlatformError::Encode(format!(
+                        "OpenH264 produced no decodable frame (type={frame_type:?}, bytes={})",
+                        bytes.len()
+                    )));
+                }
+
+                let is_keyframe = matches!(frame_type, FrameType::IDR | FrameType::I);
+
+                Ok((bytes, is_keyframe))
+            }
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Self::Nvenc { encoder, uv } => {
+                use openh264::formats::YUVSource;
+                let (width, _) = yuv.dimensions();
+                for ((pair, u), v) in uv.chunks_exact_mut(2).zip(yuv.u()).zip(yuv.v()) {
+                    pair.copy_from_slice(&[*u, *v]);
+                }
+                let frame = rusty_nvenc::Frame {
+                    y: yuv.y(),
+                    y_stride: width,
+                    uv,
+                    uv_stride: width,
+                    pts: index,
+                    duration: 1,
+                    force_keyframe: force,
+                };
+                let packet = encoder
+                    .encode(&frame)
+                    .map_err(|e| PlatformError::Encode(e.to_string()))?
+                    .filter(|p| !p.data.is_empty() && (!force || p.keyframe))
+                    .ok_or_else(|| PlatformError::Encode("NVENC did not return the requested frame".into()))?;
+                Ok((packet.data, packet.keyframe))
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn independent_idr(data: &[u8], size: (usize, usize)) -> bool {
+    use openh264::formats::YUVSource;
+    let info = inspect_annex_b_frame(data);
+    if !info.has_idr || !info.has_pps || !info.sps.is_some_and(|s| s.is_compatible_with_42e01f()) {
+        return false;
+    }
+    let Ok(mut decoder) = openh264::decoder::Decoder::new() else {
+        return false;
+    };
+    matches!(decoder.decode(data),Ok(Some(frame)) if frame.dimensions() == size)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn nvenc(width: u32, height: u32, fps: u32, period: u32, bitrate: u32) -> Option<VideoEncoder> {
+    use rusty_nvenc::{Bitrate, Config, Preset, Profile, RateControl, Tuning};
+    let mut c = Config::h264(width, height);
+    c.profile = Profile::H264Baseline;
+    c.h264.entropy_coding = Some(rusty_nvenc::EntropyCoding::Cavlc);
+    c.h264.transform_8x8 = Some(false);
+    c.h264.slices = Some(1);
+    c.frame_rate = (fps, 1);
+    c.preset = Preset::P4;
+    c.tuning = Tuning::UltraLowLatency;
+    c.rate_control = RateControl::Cbr(Bitrate::new(bitrate));
+    c.b_frames = Some(0);
+    c.gop_length = Some(period);
+    c.zero_reorder_delay = Some(true);
+    c.output_delay = Some(0);
+    let encoder = Box::new(rusty_nvenc::Encoder::new(&c).ok()?);
+    let sps = inspect_annex_b_frame(&encoder.parameter_sets().ok()?).sps?;
+    if !sps.is_compatible_with_42e01f() {
+        return None;
+    }
+    Some(VideoEncoder::Nvenc { encoder, uv: vec![0; width as usize * height as usize / 2] })
+}
+
+fn build_encoder(width: u32, height: u32, fps: u32, keyframe_interval: u64) -> Result<VideoEncoder, PlatformError> {
     let bitrate = target_bitrate_bps(width, height, fps);
     let intra_period = u32::try_from(keyframe_interval).unwrap_or(u32::MAX);
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(encoder) = nvenc(width, height, fps, intra_period, bitrate) {
+        tracing::info!("H.264 encoder: NVENC");
+        return Ok(encoder);
+    }
+    software_encoder(bitrate, fps, intra_period)
+}
+
+fn software_encoder(bitrate: u32, fps: u32, intra_period: u32) -> Result<VideoEncoder, PlatformError> {
+    tracing::info!("H.264 encoder: OpenH264");
     // CameraVideoRealTime permits `scene_change_detect(false)` (OpenH264 forces scene-change IDRs
     // on in ScreenContentRealTime), giving a strictly deterministic IDR cadence (0, N, 2N, ...)
     // alongside Baseline profile + Level 3.1 compatible with Skydive's SDP `profile-level-id=42e01f`.
@@ -638,6 +763,7 @@ fn build_encoder(width: u32, height: u32, fps: u32, keyframe_interval: u64) -> R
         .vui(VuiConfig::bt601());
 
     Encoder::with_api_config(openh264::OpenH264API::from_source(), cfg)
+        .map(VideoEncoder::Software)
         .map_err(|e| PlatformError::Encode(e.to_string()))
 }
 
@@ -723,11 +849,44 @@ mod xcap_backend {
 
     struct XcapMonitorBackend {
         monitor: Option<Monitor>,
+        #[cfg(windows)]
+        dxgi: Option<super::windows_dxgi::Duplication>,
+        #[cfg(windows)]
+        selected: DisplayInfo,
     }
 
     impl CaptureBackend for XcapMonitorBackend {
         fn backend_name(&self) -> &'static str {
+            #[cfg(windows)]
+            if self.dxgi.is_some() {
+                return "dxgi";
+            }
             "xcap"
+        }
+
+        #[cfg(windows)]
+        fn capture_if_changed(&mut self, cancel: Option<&AtomicBool>) -> Result<Option<CapturedFrame>, PlatformError> {
+            let Some(dxgi) = self.dxgi.as_mut() else {
+                return self.capture_rgba(cancel).map(Some);
+            };
+            let monitor =
+                self.monitor.as_ref().ok_or_else(|| PlatformError::Capture("screen capture stopped".into()))?;
+            let verify = |expected: &DisplayInfo| {
+                if crate::display::xcap_display(monitor)? != *expected {
+                    return Err(PlatformError::Capture("display layout changed during capture".into()));
+                }
+                Ok(())
+            };
+            verify(&dxgi.display)?;
+            let pixels = dxgi.read()?;
+            verify(&dxgi.display)?;
+            Ok(pixels.map(|rgba| CapturedFrame {
+                width: dxgi.display.width as usize,
+                height: dxgi.display.height as usize,
+                rgba,
+                updated_display: None,
+                generation: 0,
+            }))
         }
 
         fn capture_rgba(&mut self, _cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError> {
@@ -736,6 +895,10 @@ mod xcap_backend {
                 .as_ref()
                 .ok_or_else(|| PlatformError::Capture("xcap capture backend has been stopped".into()))?;
             let before = crate::display::xcap_display(monitor)?;
+            #[cfg(windows)]
+            if self.selected != before {
+                return Err(PlatformError::Capture("display layout changed before capture".into()));
+            }
             let img = monitor.capture_image().map_err(|e| PlatformError::Capture(e.to_string()))?;
             let after = crate::display::xcap_display(monitor)?;
             if before != after {
@@ -774,7 +937,13 @@ mod xcap_backend {
         let initial_source_size = (phys_w.max(16), phys_h.max(16));
 
         Ok(OpenedBackend {
-            backend: Box::new(XcapMonitorBackend { monitor: Some(monitor) }),
+            backend: Box::new(XcapMonitorBackend {
+                monitor: Some(monitor),
+                #[cfg(windows)]
+                dxgi: super::windows_dxgi::Duplication::open(&selected),
+                #[cfg(windows)]
+                selected: selected.clone(),
+            }),
             display: selected,
             coordinate_space,
             initial_source_size,
@@ -2671,6 +2840,18 @@ mod tests {
             4,
         )
         .unwrap()
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn desktop_keyframe_must_decode_at_the_expected_size() {
+        let mut cap = capturer_for_generations([1, 1]);
+        let key = cap.capture_and_encode().unwrap();
+        let delta = cap.capture_and_encode().unwrap();
+        assert!(independent_idr(&key.annex_b, (320, 180)));
+        assert!(!independent_idr(&key.annex_b, (640, 360)));
+        assert!(!independent_idr(&delta.annex_b, (320, 180)));
+        assert!(!independent_idr(&[], (320, 180)));
     }
 
     #[test]

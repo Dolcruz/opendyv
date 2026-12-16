@@ -4,6 +4,7 @@ fn main() {
     for fps in [4, 8, 12, 16] {
         let mut cap = H264ScreenCapturer::open_primary(1280, fps).unwrap();
         let frame = cap.capture_and_encode().unwrap();
+        println!("capture backend: {}, encoder: {}", cap.backend_name(), cap.encoder_name());
         let period = Duration::from_secs_f64(1.0 / fps as f64);
         let mut times = Vec::new();
         let mut bytes = 0;

@@ -369,12 +369,12 @@ impl OpenDyvGui {
                     .id(egui::Id::unique(PROMPT_ID))
                     .hint_text("Was soll Skydive tun?")
                     .margin(egui::Margin::symmetric(12, 10))
-                    .desired_width(ui.available_width() - 115.),
+                    .desired_width(ui.available_width() - 108.),
             );
             let ready = self.ready();
             let send = ui.add_enabled(
                 ready && !self.prompt.trim().is_empty(),
-                egui::Button::new("Senden").min_size(vec2(76., 36.)).corner_radius(10),
+                egui::Button::new("Senden").min_size(vec2(80., 36.)).corner_radius(10),
             );
             if send.clicked() || (ready && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                 self.send(ui.ctx());
@@ -467,12 +467,70 @@ impl OpenDyvGui {
         } else {
             egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
                 for line in &view.log {
-                    let color = if line.contains("ok=false") { C::LIGHT_RED } else { C::from_rgb(193, 205, 226) };
-                    ui.label(R::new(line).monospace().size(12.).color(color));
+                    let (label, result) = activity(line);
+                    ui.horizontal(|ui| {
+                        let dot = match result {
+                            Some(true) => accent,
+                            Some(false) => C::LIGHT_RED,
+                            None => C::from_rgb(123, 183, 255),
+                        };
+                        let (area, _) = ui.allocate_exact_size(vec2(9., 20.), egui::Sense::hover());
+                        ui.painter().circle_filled(area.center(), 3., dot);
+                        ui.add(egui::Label::new(R::new(label).size(13.)).truncate()).on_hover_text(line);
+                        if let Some(ok) = result {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let status = if !ok {
+                                    "Fehlgeschlagen"
+                                } else if view.simulated {
+                                    "Simuliert"
+                                } else {
+                                    "OK"
+                                };
+                                ui.label(R::new(status).size(12.).color(dot));
+                            });
+                        }
+                    });
                 }
             });
         }
     }
+}
+
+// Keep the command receipt available on hover, including unrecognized future commands.
+fn activity(line: &str) -> (&str, Option<bool>) {
+    match line {
+        "Prompt sent" => return ("Auftrag gesendet", None),
+        "Annotations cleared" => return ("Markierungen gelöscht", None),
+        "Confirmation simulated (dry run)" => return ("Bestätigung simuliert", None),
+        _ => {}
+    }
+    let Some((kind, status)) =
+        line.strip_prefix("[cmd #").and_then(|s| s.split_once("] ")).and_then(|(_, s)| s.split_once(" -> ok="))
+    else {
+        return (line, None);
+    };
+    let ok = match status.split_whitespace().next() {
+        Some("true") => true,
+        Some("false") => false,
+        _ => return (line, None),
+    };
+    let name = match kind {
+        "move" => "Maus bewegen",
+        "click" => "Klicken",
+        "drag" => "Ziehen",
+        "scroll" => "Scrollen",
+        "press" => "Taste drücken",
+        "hold" => "Taste halten",
+        "release" => "Taste loslassen",
+        "hotkey" => "Tastenkombination",
+        "text" => "Text eingeben",
+        "inspect" => "Bildschirm prüfen",
+        "confirm" => "Bestätigung",
+        "wait" | "sleep" => "Warten",
+        "hangup" | "stop" => "Sitzung beenden",
+        _ => kind,
+    };
+    (name, Some(ok))
 }
 
 fn color(value: &str) -> egui::Color32 {
@@ -700,6 +758,11 @@ pub fn launch_gui(session_options: RunOptions) -> Result<()> {
         "opendyv",
         options,
         Box::new(move |cc| {
+            #[cfg(windows)]
+            if let Some(window) = cc.winit_window() {
+                use winit::platform::windows::WindowExtWindows;
+                window.set_undecorated_shadow(false);
+            }
             let ctx = &cc.egui_ctx;
             let mut visuals = egui::Visuals::dark();
             visuals.override_text_color = Some(egui::Color32::from_rgb(230, 235, 247));
@@ -735,6 +798,13 @@ mod tests {
     use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind};
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn activity_preserves_failures_and_unknown_lines() {
+        assert_eq!(activity("[cmd #44] confirm -> ok=false"), ("Bestätigung", Some(false)));
+        assert_eq!(activity("[cmd #3] inspect -> ok=true"), ("Bildschirm prüfen", Some(true)));
+        assert_eq!(activity("Safety: stopped"), ("Safety: stopped", None));
+    }
 
     fn launcher() -> (egui::Context, OpenDyvGui) {
         let crate::Commands::Gui(args) =
@@ -977,7 +1047,7 @@ mod tests {
     async fn dry_run_launcher_reports_clipping_once_per_revision_without_payloads() {
         let (_guard, logs) = crate::runner::tests::capture_logs();
         let (ctx, mut app) = launcher();
-        app.session.view.target = Some((vec2(400.0, 200.0), InputBackendKind::DryRun));
+        app.session.view.target = Some((vec2(400.0, 200.0), opendyv_platform::InputBackendKind::DryRun));
         let executor = dry_executor(app.session.overlay.clone());
         let private = "private-sample";
         for command in [

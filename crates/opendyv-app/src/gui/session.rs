@@ -30,6 +30,7 @@ impl Confirmation {
 pub(super) struct View {
     pub target: Option<(egui::Vec2, InputBackendKind)>,
     pub connected: bool,
+    pub simulated: bool,
     pub confirmation: Option<Arc<Confirmation>>,
     pub status: String,
     pub safety: String,
@@ -213,10 +214,10 @@ impl Session {
         options.initial_prompt = prompt.map(str::to_owned);
         self.overlay.clear();
         self.overlay.set_status_label(None);
-        self.view = View::default();
+        self.view = View { simulated: options.dry_run, ..View::default() };
         let (tx, input) = mpsc::channel(16);
         let (stop, stopped) = oneshot::channel();
-        let (updates, rx) = watch::channel(View::default());
+        let (updates, rx) = watch::channel(self.view.clone());
         let publisher = Publisher { updates, ctx: ctx.clone() };
         let overlay = self.overlay.clone();
         let microphone = self.microphone.clone();
