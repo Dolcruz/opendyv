@@ -316,13 +316,25 @@ trait SessionTransport {
     fn close(&self) -> impl Future<Output = Result<()>>;
 }
 
+fn with_send_context(session: &SkydiveSession, mut event: ServerEvent) -> ServerEvent {
+    if let ServerEvent::Error { code: Some(code), message } = &mut event
+        && code == "invalid_event"
+        && let Some(summary) = session.last_sent_summary()
+    {
+        let detail = message.get_or_insert_with(String::new);
+        detail.push_str(" · Zuletzt gesendet: ");
+        detail.push_str(&summary);
+    }
+    event
+}
+
 impl SessionTransport for SkydiveSession {
     async fn next_event(&mut self) -> Option<ServerEvent> {
-        SkydiveSession::next_event(self).await
+        SkydiveSession::next_event(self).await.map(|event| with_send_context(self, event))
     }
 
     fn try_next_disconnect_diagnostic(&mut self) -> Option<ServerEvent> {
-        SkydiveSession::try_next_disconnect_diagnostic(self)
+        SkydiveSession::try_next_disconnect_diagnostic(self).map(|event| with_send_context(self, event))
     }
 
     fn closed_watcher(&self) -> watch::Receiver<bool> {

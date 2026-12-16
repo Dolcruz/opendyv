@@ -257,6 +257,10 @@ impl SkydiveSession {
             .map(|ev| redact_server_event(&self.creds, ev))
     }
 
+    pub fn last_sent_summary(&self) -> Option<String> {
+        self.peer.last_sent()
+    }
+
     pub async fn next_event(&mut self) -> Option<ServerEvent> {
         loop {
             if *self.transport_closed.borrow() {

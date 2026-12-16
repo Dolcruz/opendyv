@@ -585,6 +585,7 @@ type CloseOutcomeReceiver = watch::Receiver<Option<Result<(), String>>>;
 pub struct TransceiverPeer {
     pc: Arc<dyn PeerConnection>,
     dc: Arc<dyn DataChannel>,
+    last_sent: Arc<StdMutex<Option<String>>>,
     video: MediaSender,
     audio: Option<MediaSender>,
     lifecycle: Arc<watch::Sender<PeerLifecycle>>,
@@ -817,6 +818,7 @@ impl TransceiverPeer {
         Ok(Self {
             pc,
             dc,
+            last_sent: Default::default(),
             video,
             audio,
             lifecycle,
@@ -1033,11 +1035,16 @@ impl TransceiverPeer {
         self.disconnected.subscribe()
     }
 
+    pub(crate) fn last_sent(&self) -> Option<String> {
+        self.last_sent.lock().ok()?.clone()
+    }
+
     pub fn send_event<'a>(
         &self,
         event: &'a ClientEvent,
     ) -> impl Future<Output = Result<(), TransceiverError>> + Send + use<'a> {
         let dc = Arc::clone(&self.dc);
+        let last_sent = Arc::clone(&self.last_sent);
         let clear = matches!(event, ClientEvent::AudioClear {})
             .then(|| (Arc::clone(&self.audio_clear_epoch), Arc::clone(&self.audio_clear_epoch_atomic)));
         async move {
@@ -1048,6 +1055,22 @@ impl TransceiverPeer {
                 bump_audio_clear_epoch(&epoch, &atomic);
             }
             dc.send_text(&text).await?;
+            // Never retain IDs, key names, command output, prompt text or local errors.
+            let summary = match event {
+                ClientEvent::ComputerCommandResults { results, .. } => {
+                    let ok = results.iter().filter(|r| r.ok).count();
+                    format!("computer.command.results ({ok} OK, {} failed)", results.len() - ok)
+                }
+                ClientEvent::InputTextAppend { .. } => "input.text.append".into(),
+                ClientEvent::ComputerInputNack { .. } => "computer.input.nack".into(),
+                ClientEvent::ToolResultSubmit { .. } => "tool.result.submit".into(),
+                ClientEvent::AnnotationsClear {} => "annotations.clear".into(),
+                ClientEvent::AudioClear {} => "audio_clear".into(),
+                ClientEvent::TelemetryReport(_) => "telemetry.report".into(),
+            };
+            if let Ok(mut last) = last_sent.lock() {
+                *last = Some(summary);
+            }
             Ok(())
         }
     }

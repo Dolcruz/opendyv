@@ -40,6 +40,10 @@ cargo build --locked --release --bin opendyv
 * SIMD bilinear scaling precedes I420 conversion. On supported x64 NVIDIA systems the encoder uses H.264 Constrained Baseline with zero frame reordering. A fresh OpenH264 decoder checks forced IDRs. The software encoder takes over if NVENC cannot initialize, announces an incompatible profile or fails the keyframe check. Other encode errors surface to the session. This is not a zero-copy pipeline.
 * Single-screen Windows target is 12 fps with a maximum width of 1280 pixels and H.264 Level 3.1 constraints. The 16:9 test output was 1280×720. The encoder requests a keyframe every two seconds and on recovery. The target bitrate scales with picture size and frame rate.
 
+## Diagnosing a rejected event
+
+On `invalid_event` the launcher shows the last successful DataChannel send, including the number of successful and failed results for a command batch. The server can respond asynchronously. This line is timing context, not proof of which event was rejected. The summary retains no command IDs, key names, prompt content or output and is replaced on the next successful send. Input error details stay local. The generic `execution_failed` fallback has been checked with the local test peer only.
+
 ## Measurements
 
 Run `cargo run --release --locked -p opendyv-platform --example frame_cost` on a non-sensitive desktop. It captures the primary display locally and prints summary statistics. Each setting uses one warm-up frame and four seconds worth of frames. No network or model is involved.

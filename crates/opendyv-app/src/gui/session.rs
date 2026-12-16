@@ -337,6 +337,39 @@ mod tests {
         assert!(session.dry_run);
     }
 
+    #[tokio::test]
+    async fn invalid_event_after_key_sequence_reports_only_batch_shape() {
+        let peer = MockPeer::new();
+        let (server, mut session, ctx) = launcher(&peer).await;
+        session.submit(&ctx, Some("private-prompt"), credentials()).unwrap();
+        peer.wait_for_received(1, WAIT).await.unwrap();
+        peer.act(vec![PeerAction::commands(
+            1,
+            vec![
+                ready("r1", json!({"type":"release"})),
+                ready("h1", json!({"type":"hold","key":"Control"})),
+                ready("h2", json!({"type":"hold","key":"Shift"})),
+                ready("p1", json!({"type":"press","key":"A"})),
+                ready("r2", json!({"type":"release"})),
+            ],
+        )])
+        .await
+        .unwrap();
+        let ClientEvent::ComputerCommandResults { results, .. } = peer.wait_for_received(2, WAIT).await.unwrap() else {
+            panic!("missing results")
+        };
+        assert_eq!(results.len(), 5);
+        assert!(results.iter().all(|r| r.ok && r.output.is_none() && r.error.is_none()));
+        peer.act(vec![PeerAction::error("invalid_event", "Expected a valid computer-profile event.")]).await.unwrap();
+        wait(&mut session, &ctx, |v| v.finished).await;
+        let err = session.view.error.as_deref().unwrap();
+        assert!(err.contains("computer.command.results (5 OK, 0 failed)"), "{err}");
+        assert!(!err.contains("private-prompt") && !err.contains("Shift"));
+        drop(session);
+        peer.shutdown().await;
+        server.shutdown().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prompt_connects_and_tracks_live_events_until_escape() {
         let peer = MockPeer::new();
@@ -384,7 +417,7 @@ mod tests {
         assert_eq!(results.len(), 5);
         assert!(results[..4].iter().all(|r| r.ok));
         assert!(!results[4].ok);
-        assert_eq!(results[4].error.as_deref(), Some("missing drawing points"));
+        assert_eq!(results[4].error.as_deref(), Some("execution_failed"));
         assert_eq!(results[1].command_id, "move");
         assert_eq!(results[1].output, None);
         session.poll(&ctx);

@@ -545,7 +545,12 @@ mod wire_command_results {
                         (true, _) => None,
                         (false, Some("denied")) => Some("confirmation_denied"),
                         (false, Some("confirmation_cancelled")) => Some("confirmation_cancelled"),
-                        (false, _) => r.error.as_deref().filter(|s| !s.is_empty()),
+                        (false, _) => Some(match r.error.as_deref() {
+                            Some("inspection_timeout") => "inspection_timeout",
+                            Some("confirmation_denied") => "confirmation_denied",
+                            Some("confirmation_cancelled") => "confirmation_cancelled",
+                            _ => "execution_failed",
+                        }),
                     },
                     output,
                 }
@@ -920,6 +925,24 @@ mod tests {
         let bytes = ClientEvent::command_results(vec![result]).to_wire_bytes().unwrap();
         let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(wire["results"][0], serde_json::json!({"command_id":"inspect-1", "status":"succeeded"}));
+    }
+
+    #[test]
+    fn failure_codes_never_contain_local_input_details() {
+        for error in [Some("input execution error: private-key"), Some("skipped after earlier command failure"), None] {
+            let result = CommandExecutionResult {
+                command_id: "a".into(),
+                ok: false,
+                error: error.map(String::from),
+                output: None,
+                timing: None,
+            };
+            let wire = serde_json::to_value(ClientEvent::command_results(vec![result])).unwrap();
+            assert_eq!(
+                wire["results"][0],
+                serde_json::json!({"command_id":"a","status":"failed","code":"execution_failed"})
+            );
+        }
     }
 
     #[test]
