@@ -140,7 +140,7 @@ session ends the run.
 - `--reasoning <LEVEL>`: reasoning effort (`none`, `xlow`, `low`, `medium`,
   `high`, `xhigh`, `2xhigh`, `3xhigh`, or `max`; default `medium`). Any other
   value is rejected.
-- `--fps <N>`: target capture frames per second (default `4`).
+- `--fps <N>`: target capture frames per second (default `12` on Windows, `4` elsewhere).
 - `--max-width <PX>`: maximum encoded screen width in pixels (default `1280`).
   `0` removes this cap, values below `16` count as `16`, and the H.264 level
   and encoder limits apply either way.

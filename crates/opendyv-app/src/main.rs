@@ -88,7 +88,7 @@ struct SessionArgs {
     #[arg(long, value_enum, default_value_t = ReasoningEffortArg::Medium)]
     reasoning: ReasoningEffortArg,
     /// Target capture FPS
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = if cfg!(windows) { 12 } else { 4 })]
     fps: u32,
     /// Max encoded screen width in pixels
     #[arg(long, default_value_t = 1280)]
