@@ -361,6 +361,55 @@ fn windows_has_vk_mapping(c: char) -> bool {
     unsafe { VkKeyScanExW(encoded[0], layout) >= 0 }
 }
 
+// Text is literal. Do not send Enter/Tab shortcuts as well as the corresponding
+// Unicode packets. CRLF is one grapheme and survives the cancellable chunk split.
+#[cfg(windows)]
+fn windows_text_events(text: &str, marker: usize) -> Vec<windows::Win32::UI::Input::KeyboardAndMouse::INPUT> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let mut events = Vec::with_capacity(text.len() * 2);
+    let mut cr = false;
+    for unit in text.encode_utf16() {
+        let skip = cr && unit == 10;
+        cr = unit == 13;
+        if skip {
+            continue;
+        }
+        for dw_flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+            events.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wScan: if unit == 10 { 13 } else { unit },
+                        dwFlags: dw_flags,
+                        dwExtraInfo: marker,
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+    }
+    events
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_text_pairs_utf16_units_and_emits_one_newline() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let events = windows_text_events("ä🌐\r\nx\ty\n", 42);
+    let expected: Vec<_> = "ä🌐\rx\ty\r".encode_utf16().collect();
+    assert_eq!(events.len(), expected.len() * 2);
+    for (pair, unit) in events.chunks_exact(2).zip(expected) {
+        for (idx, event) in pair.iter().enumerate() {
+            assert_eq!(event.r#type, INPUT_KEYBOARD);
+            // SAFETY: windows_text_events initializes the keyboard member.
+            let key = unsafe { event.Anonymous.ki };
+            assert_eq!(key.wScan, unit);
+            assert_eq!(key.dwExtraInfo, 42);
+            assert_eq!(key.dwFlags, if idx == 0 { KEYEVENTF_UNICODE } else { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP });
+        }
+    }
+}
+
 impl InputDriver for Enigo {
     fn move_mouse(&mut self, x: i32, y: i32, coordinate: Coordinate) -> Result<(), PlatformError> {
         #[cfg(windows)]
@@ -406,6 +455,25 @@ impl InputDriver for Enigo {
     }
 
     fn text(&mut self, text: &str) -> Result<(), PlatformError> {
+        #[cfg(windows)]
+        {
+            if text.is_empty() {
+                return Ok(());
+            }
+            let events = windows_text_events(text, self.get_marker_value());
+            // SAFETY: the slice owns initialized INPUT records for the entire call.
+            let sent = unsafe {
+                windows::Win32::UI::Input::KeyboardAndMouse::SendInput(
+                    &events,
+                    std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>() as i32,
+                )
+            };
+            if sent as usize != events.len() {
+                return Err(PlatformError::Input("Windows did not accept the entire text input".into()));
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
         Keyboard::text(self, text).map_err(|e| PlatformError::Input(e.to_string()))
     }
 
@@ -1251,7 +1319,9 @@ impl DesktopCommandExecutor {
                     coordinate_space,
                     "Received annotation"
                 );
-                return match self.overlay.apply_command(cmd) {
+                let display = &self.config.display;
+                let frame = self.video_frame.unwrap_or((display.width, display.height));
+                return match self.overlay.apply_in_frame(cmd, frame) {
                     OverlayOutcome::Applied => Ok(Some("overlay_updated".into())),
                     OverlayOutcome::Cleared => Ok(Some("annotations_cleared".into())),
                     OverlayOutcome::NonDrawing => Ok(Some("non_drawing".into())),

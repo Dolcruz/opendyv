@@ -78,6 +78,19 @@ Dry runs check the same target format as real input. The activity panel
 shows a short reason when a pointer action fails. Ink events appear as
 “Markierung” and do not move the Windows cursor.
 
+## Typing and desktop ink
+
+Enter sends a prompt. Shift+Enter inserts a line break. Paste keeps line
+breaks and the scrollable draft stays editable if it exceeds the protocol's
+65,536-byte limit including JSON framing. Windows text commands emit paired
+Unicode events, with CRLF treated as a single line break.
+
+During a connected video session, drawings appear over the shared desktop.
+The transparent window passes clicks through to the underlying apps. The
+eraser removes whole objects touched by the stroke. Use “Markierungen” →
+“Löschen” to clear everything. The desktop overlay closes when disconnected.
+Text answers stay in the toolbar so they do not cover each other on the desktop.
+
 ## Answers and screenshots
 
 Ask for a visible answer to see the latest text annotation below the bar.

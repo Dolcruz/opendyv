@@ -170,7 +170,10 @@ fn checked_length(value: Option<f64>, default: f64) -> Result<f64, OverlayError>
     valid_length(value).then_some(value).ok_or(OverlayError::InvalidDimensions)
 }
 
+mod eraser;
+
 enum OverlayAction {
+    Erase(Vec<CommandPoint>, f64),
     Add(OverlayDrawable),
     Clear,
     NonDrawing,
@@ -258,7 +261,16 @@ impl OverlayAction {
                     | InkTool::Pen5
                     | InkTool::Pen6
                     | InkTool::Pen7 => path(&ink.points, color, ink.size.or(style.width))?,
-                    InkTool::Bg | InkTool::Eraser | InkTool::Selection => return Err(UnsupportedTool),
+                    InkTool::Eraser => {
+                        if ink.points.is_empty() {
+                            return Err(MissingPoints);
+                        }
+                        if !ink.points.iter().all(valid_point) {
+                            return Err(InvalidPoint);
+                        }
+                        return Ok(Self::Erase(ink.points.clone(), checked_length(ink.size.or(style.width), 3.0)?));
+                    }
+                    InkTool::Bg | InkTool::Selection => return Err(UnsupportedTool),
                 }
             }
             CommandKind::Label => {
@@ -322,12 +334,21 @@ impl OverlayState {
     }
 
     pub fn apply_command(&self, cmd: &CommandBody) -> OverlayOutcome {
+        self.apply_in_frame(cmd, (1, 1))
+    }
+
+    pub(crate) fn apply_in_frame(&self, cmd: &CommandBody, frame: (u32, u32)) -> OverlayOutcome {
         let action = OverlayAction::from_command(cmd);
         let mut drawings = self.drawings.lock().unwrap();
         let outcome = match action {
             Ok(OverlayAction::Clear) => {
                 drawings.items.clear();
                 OverlayOutcome::Cleared
+            }
+            Ok(OverlayAction::Erase(points, width)) => {
+                let before = drawings.items.len();
+                eraser::erase(&mut drawings.items, &points, width, frame);
+                if drawings.items.len() == before { OverlayOutcome::NonDrawing } else { OverlayOutcome::Applied }
             }
             Ok(OverlayAction::Add(item)) => {
                 if drawings.items.len() == MAX_DRAWINGS {

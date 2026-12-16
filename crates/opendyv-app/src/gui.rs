@@ -10,37 +10,14 @@ use opendyv_platform::{
     DisplayServer, OverlayDrawable, detect_display_server,
     overlay::{OverlayStyle, normalized},
 };
-use opendyv_protocol::{CommandPoint, MAX_EVENT_BYTES};
+use opendyv_protocol::CommandPoint;
+#[cfg(test)]
+use opendyv_protocol::MAX_EVENT_BYTES;
 
 use crate::runner::RunOptions;
 use session::Session;
 
 const PROMPT_ID: &str = "launcher_prompt";
-
-struct PromptBuffer<'a>(&'a mut String);
-
-impl egui::TextBuffer for PromptBuffer<'_> {
-    fn is_mutable(&self) -> bool {
-        true
-    }
-
-    fn as_str(&self) -> &str {
-        self.0
-    }
-
-    fn insert_text(&mut self, text: &str, index: egui::text::CharIndex) -> usize {
-        let remaining = MAX_EVENT_BYTES.saturating_sub(self.0.len());
-        self.0.insert_text(&text[..text.floor_char_boundary(remaining)], index)
-    }
-
-    fn delete_char_range(&mut self, range: std::ops::Range<egui::text::CharIndex>) {
-        self.0.delete_char_range(range);
-    }
-
-    fn type_id(&self) -> std::any::TypeId {
-        std::any::TypeId::of::<PromptBuffer<'static>>()
-    }
-}
 
 struct OpenDyvGui {
     icon: egui::TextureHandle,
@@ -107,7 +84,10 @@ impl OpenDyvGui {
     fn refresh_annotations(&mut self) {
         let Some((revision, items)) = self.session.overlay.snapshot_since(self.revision) else { return };
         let added = revision.wrapping_sub(self.revision) as usize;
-        if items.iter().rev().take(added).any(|item| matches!(item, OverlayDrawable::Label { .. })) {
+        let latest = |item: &&OverlayDrawable| matches!(item, OverlayDrawable::Label { .. });
+        if items.iter().rev().take(added).any(|item| matches!(item, OverlayDrawable::Label { .. }))
+            && items.iter().rfind(latest) != self.drawables.iter().rfind(latest)
+        {
             self.answer_open = !self.expanded;
             self.reveal_latest = true;
             self.annotations = true;
@@ -196,6 +176,54 @@ impl OpenDyvGui {
                 );
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn desktop_ink(&self, ctx: &egui::Context) {
+        let view = &self.session.view;
+        if !view.connected
+            || self.session.stopping()
+            || self.session.options.no_video
+            || !self.drawables.iter().any(|item| !matches!(item, OverlayDrawable::Label { .. }))
+        {
+            return;
+        }
+        let (Some((frame, _)), Some(size)) = (view.target, view.desktop_size) else { return };
+        let origin = match &self.session.desktop {
+            Some(layout) => match layout.desktop_bounds() {
+                Ok(display) => egui::pos2(display.x as f32, display.y as f32),
+                Err(_) => return,
+            },
+            None => egui::Pos2::ZERO, // Windows places the primary display at (0, 0).
+        };
+        let ppp = ctx.pixels_per_point();
+        let viewport = egui::ViewportBuilder::default()
+            .with_title("OpenDyv Ink")
+            .with_position(origin / ppp)
+            .with_inner_size(size / ppp)
+            .with_active(false)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_taskbar(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_mouse_passthrough(true);
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("desktop-ink"), viewport, |ui, class| {
+            if class != egui::ViewportClass::Immediate {
+                return;
+            }
+            let ppp = ui.ctx().pixels_per_point();
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, size / ppp);
+            if let Some(actual) = ui.input(|i| i.viewport().outer_rect) {
+                if (actual.min * ppp - origin).abs().max_elem() >= 1. {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::OuterPosition(origin / ppp));
+                }
+                if (actual.size() * ppp - size).abs().max_elem() >= 1. {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(bounds.size()));
+                }
+            }
+            paint_annotations(ui.painter(), bounds, frame, &self.drawables);
+        });
     }
 
     fn ready(&self) -> bool {
@@ -440,19 +468,43 @@ impl OpenDyvGui {
             return;
         }
         ui.horizontal(|ui| {
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut PromptBuffer(&mut self.prompt))
-                    .id(egui::Id::unique(PROMPT_ID))
-                    .hint_text("Was soll Skydive tun?")
-                    .margin(egui::Margin::symmetric(12, 10))
-                    .desired_width(ui.available_width() - 108.),
-            );
+            let width = ui.available_width() - 96.;
+            let resp = ui
+                .allocate_ui(egui::vec2(width, 42.), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(PROMPT_ID)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.prompt)
+                                    .id(egui::Id::unique(PROMPT_ID))
+                                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter))
+                                    .hint_text("Was soll Skydive tun?")
+                                    .margin(egui::Margin::symmetric(10, 6))
+                                    .desired_rows(1)
+                                    .desired_width(f32::INFINITY),
+                            )
+                        })
+                        .inner
+                })
+                .inner;
             let ready = self.ready();
             let send = ui.add_enabled(
                 ready && !self.prompt.trim().is_empty(),
                 egui::Button::new("Senden").min_size(vec2(80., 36.)).corner_radius(10),
             );
-            if send.clicked() || (ready && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+            if send.clicked()
+                || (ready
+                    && resp.has_focus()
+                    && ui.input(|i| {
+                        i.events.iter().any(|event| {
+                            matches!(event,
+                                egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. }
+                                    if modifiers.is_none()
+                            )
+                        })
+                    }))
+            {
                 self.send(ui.ctx());
             }
         });
@@ -832,6 +884,8 @@ impl eframe::App for OpenDyvGui {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         use egui::Color32 as C;
+        #[cfg(windows)]
+        self.desktop_ink(ui.ctx());
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -946,9 +1000,9 @@ mod tests {
         ctx.memory_mut(|m| m.request_focus(id));
         input(&ctx, &mut app, vec![Event::Text("a!".into()), key(Key::ArrowLeft, Modifiers::NONE)]);
         input(&ctx, &mut app, vec![Event::Paste("é\n界".into())]);
-        assert_eq!(app.prompt, "aé 界!");
+        assert_eq!(app.prompt, "aé\n界!");
         input(&ctx, &mut app, vec![key(Key::ArrowLeft, Modifiers::SHIFT), Event::Paste("🌐".into())]);
-        assert_eq!(app.prompt, "aé 🌐!");
+        assert_eq!(app.prompt, "aé\n🌐!");
         assert!(ctx.memory(|m| m.has_focus(id)));
         assert!(app.error.is_none());
     }
@@ -958,28 +1012,33 @@ mod tests {
         let (ctx, mut app) = launcher();
         ctx.memory_mut(|m| m.request_focus(egui::Id::unique(PROMPT_ID)));
         input(&ctx, &mut app, vec![Event::Paste("/clear\n".into())]);
-        assert_eq!(app.prompt, "/clear ");
+        assert_eq!(app.prompt, "/clear\n");
         input(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
         assert!(app.prompt.is_empty());
         assert!(app.error.is_none());
     }
 
     #[test]
-    fn paste_respects_utf8_byte_limit_and_preserves_the_suffix() {
+    fn oversized_paste_stays_intact_for_editing() {
         let (ctx, mut app) = launcher();
         ctx.memory_mut(|m| m.request_focus(egui::Id::unique(PROMPT_ID)));
-        input(&ctx, &mut app, vec![Event::Text("!".into()), key(Key::ArrowLeft, Modifiers::NONE)]);
-        let prefix = "a".repeat(MAX_EVENT_BYTES - 4);
-        input(&ctx, &mut app, vec![Event::Paste(format!("{prefix}é界"))]);
-        assert_eq!(app.prompt.len(), MAX_EVENT_BYTES - 1);
-        assert!(app.prompt.ends_with("é!"));
-        input(&ctx, &mut app, vec![Event::Paste("xy".into())]);
-        assert_eq!(app.prompt.len(), MAX_EVENT_BYTES);
-        assert!(app.prompt.ends_with("éx!"));
-        assert!(app.error.is_none());
+        let text = "a".repeat(MAX_EVENT_BYTES) + "é界!";
+        input(&ctx, &mut app, vec![Event::Paste(text.clone())]);
+        assert_eq!(app.prompt, text);
         input(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
-        assert_eq!(app.error.as_deref(), Some("Prompt exceeds the session message limit"));
-        assert_eq!(app.prompt.len(), MAX_EVENT_BYTES);
+        assert_eq!(app.error.as_deref(), Some("Text zu lang für eine Nachricht. Bitte kürzen oder aufteilen."));
+        assert_eq!(app.prompt, text);
+    }
+
+    #[test]
+    fn fast_multiline_input_is_ordered_and_shift_enter_does_not_send() {
+        let (ctx, mut app) = launcher();
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(PROMPT_ID)));
+        let mut events: Vec<_> = "Äß🌐".repeat(100).chars().map(|c| Event::Text(c.to_string())).collect();
+        events.push(key(Key::Enter, Modifiers::SHIFT));
+        events.push(Event::Text("Ende".into()));
+        input(&ctx, &mut app, events);
+        assert_eq!(app.prompt, "Äß🌐".repeat(100) + "\nEnde");
     }
 
     fn render(state: &OverlayState) -> Vec<Shape> {
@@ -1065,6 +1124,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn crossing_strokes_erase_only_touched_objects_in_frame_space() {
+        let state = Arc::new(OverlayState::new());
+        let executor = dry_executor(state.clone()).with_video_frame(1280, 720);
+        for y in [0.5, 0.9] {
+            assert!(execute(&executor, json!({"type":"ink","tool":"pen","points":[[0.1,y],[0.9,y]]})).await.ok);
+        }
+        assert!(execute(&executor, json!({"type":"ink","tool":"eraser","points":[[640,100],[640,500]]})).await.ok);
+        assert!(matches!(state.snapshot().as_slice(),[OverlayDrawable::Polyline{points,..}] if points[0].y == 0.9));
+        assert!(execute(&executor, json!({"type":"ink","tool":"eraser","points":[[640,100]]})).await.ok);
+        assert_eq!(state.snapshot().len(), 1);
+        assert!(execute(&executor, json!({"type":"ink","tool":"eraser","points":[[0.5,0.9]]})).await.ok);
+        assert!(state.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn eraser_distinguishes_hollow_and_filled_geometry() {
+        let state = Arc::new(OverlayState::new());
+        let executor = dry_executor(state.clone()).with_video_frame(1280, 720);
+        for cmd in [
+            json!({"type":"circle","center":{"x":100,"y":100},"radius":40}),
+            json!({"type":"fill","origin":{"x":70,"y":70},"size":[60,60]}),
+            json!({"type":"ink","tool":"eraser","size":40,"points":[[98,100],[102,100]]}),
+        ] {
+            assert!(execute(&executor, cmd).await.ok);
+        }
+        assert!(matches!(state.snapshot().as_slice(), [OverlayDrawable::Circle { .. }]));
+        assert!(execute(&executor, json!({"type":"ink","tool":"eraser","points":[[90,100],[150,100]]})).await.ok);
+        assert!(state.snapshot().is_empty());
+    }
+
+    #[tokio::test]
     async fn dry_run_pen_ink_paints_paths_and_dots() {
         let state = Arc::new(OverlayState::new());
         let executor = dry_executor(state.clone());
@@ -1124,7 +1214,7 @@ mod tests {
             assert_eq!(result.output.as_deref(), Some("malformed_drawing"));
             assert_eq!(result.error.unwrap(), reason);
         }
-        for tool in ["bg", "eraser", "selection"] {
+        for tool in ["bg", "selection"] {
             let result = execute(&executor, json!({"type":"ink","tool":tool,"points":[[10,20]]})).await;
             assert!(!result.ok);
             assert_eq!(result.output.as_deref(), Some("unsupported_drawing"));

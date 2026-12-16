@@ -28,6 +28,8 @@ impl Confirmation {
 
 #[derive(Clone, Default)]
 pub(super) struct View {
+    #[cfg(windows)]
+    pub desktop_size: Option<egui::Vec2>,
     pub target: Option<(egui::Vec2, InputBackendKind)>,
     pub connected: bool,
     pub simulated: bool,
@@ -52,7 +54,11 @@ impl View {
                 return;
             }
             SessionEvent::Target { width, height, backend } => {
-                self.target = Some((egui::vec2(width as f32, height as f32), backend));
+                let size = egui::vec2(width as f32, height as f32);
+                // First target is the physical desktop, then the negotiated video frame.
+                #[cfg(windows)]
+                self.desktop_size.get_or_insert(size);
+                self.target = Some((size, backend));
                 return;
             }
             SessionEvent::Connected => {
@@ -195,7 +201,7 @@ impl Session {
                 _ => {}
             }
             if text.len() > MAX_EVENT_BYTES || ClientEvent::text_prompt(text).to_wire_bytes().is_err() {
-                bail!("Prompt exceeds the session message limit");
+                bail!("Text zu lang für eine Nachricht. Bitte kürzen oder aufteilen.");
             }
         }
         if let Some(worker) = &self.worker {
