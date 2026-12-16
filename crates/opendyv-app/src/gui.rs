@@ -559,6 +559,7 @@ fn activity(line: &str) -> (&str, Option<bool>) {
         "release" => "Taste loslassen",
         "hotkey" => "Tastenkombination",
         "text" => "Text eingeben",
+        "inspect" if status == "true (detail)" => "Detailansicht",
         "inspect" => "Bildschirm prüfen",
         "confirm" => "Bestätigung",
         "wait" | "sleep" => "Warten",
@@ -838,6 +839,7 @@ mod tests {
     fn activity_preserves_failures_and_unknown_lines() {
         assert_eq!(activity("[cmd #44] confirm -> ok=false"), ("Bestätigung", Some(false)));
         assert_eq!(activity("[cmd #3] inspect -> ok=true"), ("Bildschirm prüfen", Some(true)));
+        assert_eq!(activity("[cmd #4] inspect -> ok=true (detail)"), ("Detailansicht", Some(true)));
         assert_eq!(activity("Safety: stopped"), ("Safety: stopped", None));
     }
 

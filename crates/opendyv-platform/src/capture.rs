@@ -13,6 +13,8 @@ use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo};
 
 #[cfg(windows)]
 mod desktop;
+#[cfg(windows)]
+pub use desktop::ReadingLens;
 #[cfg(target_os = "linux")]
 mod wayland_pipewire;
 #[cfg(windows)]

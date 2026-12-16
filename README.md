@@ -2,7 +2,7 @@
 
 An unofficial Windows preview of [OpenDyv](https://github.com/OttoOps/opendyv), based on v0.17.0. A floating voice controller for OpenAI Skydive, with a German interface, live microphone level, keyboard controls and hardware-accelerated screen sharing.
 
-[Download the portable Windows x64 preview](https://github.com/Dolcruz/opendyv/releases/tag/windows-preview.7) · [Watch the demo](https://github.com/Dolcruz/opendyv/releases/download/windows-preview.1/OpenDyv-Windows.mp4) · [Implementation notes](windows/README.md)
+[Download the portable Windows x64 preview](https://github.com/Dolcruz/opendyv/releases/tag/windows-preview.8) · [Watch the demo](https://github.com/Dolcruz/opendyv/releases/download/windows-preview.1/OpenDyv-Windows.mp4) · [Implementation notes](windows/README.md)
 
 ![OpenDyv floating voice controller in test mode](assets/windows/controls.png)
 

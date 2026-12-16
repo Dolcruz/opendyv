@@ -270,6 +270,7 @@ impl EventLoopConfig {
 
     fn command(&self, seq: u64, kind: &CommandKind, result: &CommandExecutionResult) {
         let detail = match result.output.as_deref() {
+            Some("reading_lens") => " (detail)",
             Some("overlay_updated") => " (overlay updated)",
             Some("annotations_cleared") => " (annotations cleared)",
             Some("non_drawing") => " (non-drawing gesture)",
@@ -453,13 +454,14 @@ impl SessionCapture {
     fn open(
         display: DisplayInfo,
         _desktop: Option<DisplayDiscovery>,
+        #[cfg(windows)] lens: Option<opendyv_platform::capture::ReadingLens>,
         max_width: u32,
         fps: u32,
         cancel: &AtomicBool,
     ) -> Result<Self, PlatformError> {
         let video = match _desktop {
             #[cfg(windows)]
-            Some(layout) => H264ScreenCapturer::open_desktop(layout, fps, Some(cancel))?,
+            Some(layout) => H264ScreenCapturer::open_desktop_with_lens(layout, fps, Some(cancel), lens)?,
             _ => H264ScreenCapturer::open_display_cancellable(&display, max_width, fps, Some(cancel))?,
         };
         let mut capture = Self { video, display };
@@ -4070,7 +4072,18 @@ pub async fn run_with_hooks(
     if let Some(ice_servers) = opts.ice_servers {
         peer.ice_servers = ice_servers;
     }
+    #[cfg(windows)]
+    let lens = desktop
+        .as_ref()
+        .filter(|_| peer.high_resolution)
+        .map(|layout| opendyv_platform::capture::ReadingLens::for_layout(layout, opts.fps.max(1)))
+        .transpose()?
+        .flatten();
+    #[cfg(windows)]
+    let executor = executor.with_reading_lens(lens.clone());
     let cfg = SessionConfig {
+        #[cfg(windows)]
+        context: lens.as_ref().map(|l| l.context()),
         signaling_url: target.signaling_url,
         peer,
         model: target.model,
@@ -4087,7 +4100,17 @@ pub async fn run_with_hooks(
         opts.no_video,
         Duration::from_secs_f64(1.0 / f64::from(fps)),
         frame_tx,
-        move |cancel| SessionCapture::open(primary, desktop, opts.max_width, fps, cancel),
+        move |cancel| {
+            SessionCapture::open(
+                primary,
+                desktop,
+                #[cfg(windows)]
+                lens,
+                opts.max_width,
+                fps,
+                cancel,
+            )
+        },
         async |shutdown| {
             SkydiveSession::connect_cancellable(&creds, cfg, shutdown)
                 .await

@@ -956,6 +956,8 @@ fn is_input_command(kind: &CommandKind) -> bool {
 /// `CurrentThread` runtime it signals shutdown without blocking the runtime's sole thread.
 pub struct DesktopCommandExecutor {
     video_frame: Option<(u32, u32)>,
+    #[cfg(windows)]
+    lens: Option<crate::capture::ReadingLens>,
     config: ExecutorConfig,
     backend: InputBackendKind,
     worker: Option<InputWorker>,
@@ -1059,6 +1061,8 @@ impl DesktopCommandExecutor {
 
         Ok(Self {
             video_frame: None,
+            #[cfg(windows)]
+            lens: None,
             config,
             backend,
             worker,
@@ -1072,6 +1076,12 @@ impl DesktopCommandExecutor {
     /// Local commands and sessions without video keep native display units.
     pub fn with_video_frame(mut self, width: u32, height: u32) -> Self {
         self.video_frame = Some((width, height));
+        self
+    }
+
+    #[cfg(windows)]
+    pub fn with_reading_lens(mut self, lens: Option<crate::capture::ReadingLens>) -> Self {
+        self.lens = lens;
         self
     }
 
@@ -1123,7 +1133,25 @@ impl DesktopCommandExecutor {
         cancellation: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> CommandExecutionResult {
         let started = Instant::now();
+        #[cfg(windows)]
+        if let Some(lens) = &self.lens
+            && !matches!(cmd.kind, CommandKind::Inspect | CommandKind::Sleep)
+        {
+            lens.aim(None);
+        }
         let res = self.execute_inner(cmd, cancellation).await;
+        #[cfg(windows)]
+        if let Some(lens) = &self.lens
+            && res.is_ok() && cmd.kind == CommandKind::Move && cmd.relative != Some(true)
+            && let Ok((x, y)) = pointer_axes(cmd)
+        {
+            let display = &self.config.display;
+            let point = match self.video_frame {
+                Some((w, h)) if x > 1.0 || y > 1.0 => display.resolve_frame_point(x, y, w, h),
+                _ => display.resolve_point(x, y, None),
+            };
+            lens.aim(Some(point));
+        }
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
         match res {
@@ -1273,6 +1301,10 @@ impl DesktopCommandExecutor {
                 return Ok(Some("confirmation_cancelled".into()));
             }
             CommandKind::Inspect => {
+                #[cfg(windows)]
+                if self.lens.as_ref().is_some_and(|lens| lens.inspect()) {
+                    return Ok(Some("reading_lens".into()));
+                }
                 return Ok(Some(format!(
                     "display={}x{} os={}",
                     self.config.display.width,

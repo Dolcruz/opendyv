@@ -48,6 +48,23 @@ cargo build --locked --release --bin opendyv
 
 On `invalid_event` the launcher shows the last successful DataChannel send, including the number of successful and failed results for a command batch. The server can respond asynchronously. This line is timing context, not proof of which event was rejected. The summary retains no command IDs, key names, prompt content or output and is replaced on the next successful send. Input error details stay local. The generic `execution_failed` fallback has been checked with the local test peer only.
 
+### Automatic reading magnifier
+
+When **Alle Bildschirme** is on and the monitor layout leaves a free strip
+above or below a display, Skydive can choose a detail to read. An absolute
+pointer move selects the position. An **inspect** command then shows a live
+2× copy of the native pixels in the largest available strip. The activity
+log calls this **Detailansicht**. A 1047 × 192 strip fits 523 × 96 source
+pixels. The crop shifts inward at monitor edges and stays on the selected
+display. The next action clears the copy. Waiting and repeated inspections
+keep it open, with no timer.
+
+The copy is only in the shared video. All original screens and their input
+coordinates stay in place. The desktop itself does not zoom. In test mode a
+simulated pointer move selects the detail without moving the physical mouse.
+The model decides when to use the magnifier. If there is no suitable gap,
+the session uses the ordinary overview.
+
 ## Pointer targets
 
 In Windows video sessions, absolute pixel targets refer to the encoded video.
