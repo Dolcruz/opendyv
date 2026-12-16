@@ -170,6 +170,23 @@ impl OpenDyvGui {
             };
             ui.small(format!("{:?} / {backend:?}", self.server));
         });
+        if let Some(request) = &self.session.view.confirmation {
+            ui.push_id(std::sync::Arc::as_ptr(request), |ui| {
+                ui.heading("Allow this action?");
+                ui.horizontal(|ui| {
+                    if ui.button("Deny").clicked() {
+                        request.answer(false);
+                    }
+                    if ui.button("Allow once").clicked() {
+                        request.answer(true);
+                    }
+                });
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.label(&request.prompt);
+                });
+            });
+            return;
+        }
         ui.horizontal(|ui| {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut PromptBuffer(&mut self.prompt))
@@ -371,7 +388,9 @@ impl eframe::App for OpenDyvGui {
             .show(ui, |ui| {
                 self.controls(ui);
                 ui.add_space(6.0);
-                self.preview(ui);
+                if self.session.view.confirmation.is_none() {
+                    self.preview(ui);
+                }
             });
     }
 }

@@ -58,6 +58,8 @@ pub struct RunOptions {
 }
 
 pub enum SessionEvent {
+    Confirm { prompt: String, reply: oneshot::Sender<bool> },
+    ConfirmationClosed,
     Target { width: u32, height: u32, backend: InputBackendKind },
     Connected,
     Stopping,
@@ -3123,6 +3125,7 @@ where
 {
     let config = busy.config;
     let mut challenge = None;
+    let mut gui_reply = None;
     let mut approved = false;
     busy.drain().await;
     loop {
@@ -3146,14 +3149,28 @@ where
             config.emit(SessionEvent::Log("Confirmation simulated (dry run)".into()));
             return ConfirmDecision::Approved;
         }
-        if !config.interactive_stdin {
+        if config.observe.is_none() && !config.interactive_stdin {
             config.emit(SessionEvent::Log("Confirmation denied (no interactive terminal)".into()));
             return ConfirmDecision::Denied { reason: "confirmation denied: non-interactive stdin" };
         }
         if !*busy.stdin_open {
             return ConfirmDecision::Denied { reason: "confirmation denied: stdin closed" };
         }
-        let (code, prompted_at) = challenge.get_or_insert_with(|| {
+        if config.observe.is_some() && gui_reply.is_none() {
+            let (reply, receive) = oneshot::channel();
+            gui_reply = Some(receive);
+            let mut details = Vec::new();
+            for s in [&cmd.title, &cmd.text, &cmd.action].into_iter().flatten() {
+                if !s.trim().is_empty() && !details.contains(&s.as_str()) {
+                    details.push(s.as_str());
+                }
+            }
+            if details.is_empty() {
+                return ConfirmDecision::Denied { reason: "confirmation missing action description" };
+            }
+            let prompt = sanitize_terminal_text(&config.redactor.redact(&details.join(" — ")));
+            config.emit(SessionEvent::Confirm { prompt, reply });
+        } else if config.observe.is_none() && challenge.is_none() {
             let code = new_confirm_challenge();
             let prompt = sanitize_terminal_text(&config.redactor.redact(confirm_prompt_text(cmd)));
             print!("[confirm #{code}] \"{prompt}\" -> reply [y {code} / n]: ");
@@ -3163,14 +3180,22 @@ where
             if let Some(observer) = &config.confirm_observer {
                 let _ = observer.send(code.clone());
             }
-            (code, prompted_at)
-        });
+            challenge = Some((code, prompted_at));
+        }
         tokio::select! {
             biased;
             _ = &mut busy.shutdown => busy.exit = Some(SessionExit::Local),
             _ = wait_for_closed(busy.closed) => busy.exit = Some(SessionExit::Closed),
+            answer = async { gui_reply.as_mut().unwrap().await }, if gui_reply.is_some() => {
+                if answer != Ok(true) {
+                    return ConfirmDecision::Denied { reason: "confirmation denied by user" };
+                }
+                approved = true;
+                busy.drain().await;
+            }
             maybe_line = busy.stdin.recv() => match maybe_line {
                 Some(line) if !matches!(line.text.trim(), "/quit" | "/exit" | "/audio-clear") => {
+                    let Some((code, prompted_at)) = &challenge else { continue };
                     if line.received_at < *prompted_at {
                         continue;
                     }
@@ -3648,8 +3673,9 @@ where
                 for (idx, item) in batch.updates.iter().enumerate() {
                     let u = &item.update;
                     let Some(cmd) = u.command.as_ref() else { continue };
-                    busy.discard_stdin =
-                        cmd.kind == CommandKind::Confirm && config.interactive_stdin && !config.dry_run;
+                    busy.discard_stdin = cmd.kind == CommandKind::Confirm
+                        && (config.interactive_stdin || config.observe.is_some())
+                        && !config.dry_run;
                     busy.drain().await;
                     if busy.exit.is_some() {
                         break;
@@ -3720,6 +3746,7 @@ where
                             .await
                         };
 
+                        config.emit(SessionEvent::ConfirmationClosed);
                         let (error, output) = match decision {
                             ConfirmDecision::Approved => {
                                 has_approved_confirm = true;
@@ -5960,6 +5987,56 @@ pub(crate) mod tests {
         assert_eq!(sent[0].1[0].output.as_deref(), Some("confirmation_cancelled"));
         assert_eq!(sent[1].0, Some(2));
         assert!(sent[1].1[0].ok);
+    }
+
+    #[tokio::test]
+    async fn gui_confirmation_requires_a_positive_reply_to_release_guarded_input() {
+        for answer in [Some(false), None, Some(true)] {
+            let (ev_tx, ev_rx) = mpsc::channel(4);
+            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+            let runner = FakeRunner::default();
+            let closed = Arc::new(AtomicBool::new(false));
+            let seen = closed.clone();
+            let observe = Arc::new(move |event| match event {
+                SessionEvent::Confirm { prompt, reply } => {
+                    assert_eq!(prompt, "Continue?");
+                    if let Some(value) = answer {
+                        reply.send(value).unwrap();
+                    }
+                }
+                SessionEvent::ConfirmationClosed => seen.store(true, Ordering::SeqCst),
+                _ => {}
+            });
+            ev_tx
+                .send(ServerEvent::ComputerCommands {
+                    batch_seq: Some(1),
+                    updates: vec![
+                        ready_update("cf", parse_dsl_line("confirm Continue?").unwrap()),
+                        ready_update("after", parse_dsl_line("click").unwrap()),
+                    ],
+                })
+                .await
+                .unwrap();
+            close_after_results(ev_tx, session.results_watcher(), 1);
+            run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &OverlayState::new(),
+                None,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                EventLoopConfig { observe: Some(observe), ..Default::default() },
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+            assert!(closed.load(Ordering::SeqCst));
+            assert_eq!(session.sent_results.lock().unwrap()[0].1[0].ok, answer == Some(true));
+            assert_eq!(runner.executed_ids.lock().unwrap().len(), usize::from(answer == Some(true)));
+        }
     }
 
     #[tokio::test]

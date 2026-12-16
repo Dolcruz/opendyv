@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Result, bail};
@@ -13,10 +13,24 @@ use crate::runner::{RunOptions, SessionEvent, SessionHooks, StdinLine, run_with_
 
 const LOG_CAPACITY: usize = 100;
 
+pub(super) struct Confirmation {
+    pub prompt: String,
+    reply: Mutex<Option<oneshot::Sender<bool>>>,
+}
+
+impl Confirmation {
+    pub fn answer(&self, allow: bool) {
+        if let Some(reply) = self.reply.lock().unwrap().take() {
+            let _ = reply.send(allow);
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct View {
     pub target: Option<(egui::Vec2, InputBackendKind)>,
     pub connected: bool,
+    pub confirmation: Option<Arc<Confirmation>>,
     pub status: String,
     pub safety: String,
     pub log: VecDeque<String>,
@@ -28,6 +42,14 @@ pub(super) struct View {
 impl View {
     fn apply(&mut self, event: SessionEvent) {
         let line = match event {
+            SessionEvent::Confirm { prompt, reply } => {
+                self.confirmation = Some(Arc::new(Confirmation { prompt, reply: Mutex::new(Some(reply)) }));
+                return;
+            }
+            SessionEvent::ConfirmationClosed => {
+                self.confirmation = None;
+                return;
+            }
             SessionEvent::Target { width, height, backend } => {
                 self.target = Some((egui::vec2(width as f32, height as f32), backend));
                 return;
@@ -129,6 +151,7 @@ impl Session {
     fn join(&mut self) {
         if let Some(worker) = self.worker.take() {
             self.view.connected = false;
+            self.view.confirmation = None;
             match worker.thread.join() {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
@@ -224,6 +247,25 @@ mod tests {
     use tokio::time::timeout;
 
     const WAIT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn confirmation_buttons_answer_only_the_displayed_request_once() {
+        let mut view = View::default();
+        let (reply, mut rx) = oneshot::channel();
+        view.apply(SessionEvent::Confirm { prompt: "First?".into(), reply });
+        let first = view.confirmation.clone().unwrap();
+        first.answer(false);
+        first.answer(true);
+        assert!(!rx.try_recv().unwrap());
+        view.apply(SessionEvent::ConfirmationClosed);
+        assert!(view.confirmation.is_none());
+        let (reply, mut rx) = oneshot::channel();
+        view.apply(SessionEvent::Confirm { prompt: "Second?".into(), reply });
+        first.answer(true);
+        assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        view.confirmation.unwrap().answer(true);
+        assert!(rx.try_recv().unwrap());
+    }
 
     async fn credentials() -> Result<Credentials, AuthError> {
         Ok(Credentials {

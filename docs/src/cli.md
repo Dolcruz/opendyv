@@ -319,8 +319,10 @@ the mode while disconnected. If you launch with `--dry-run`, the launcher
 stays in DRY RUN until you quit.
 
 The window shows the session status, safety decisions and command results.
-The launcher denies live confirmation requests because it has no interactive
-terminal. Use `opendyv run` if you need to approve them.
+In LIVE CONTROL, a confirmation request replaces the prompt and annotation
+preview. Read the action, then choose **Deny** or **Allow once**. Each decision
+applies only to the displayed request. Requests without a description are
+denied. Screen and microphone sharing continue while you decide.
 
 Clear or `/clear` clears the annotation preview and sends `annotations.clear`
 when connected. To end the session, choose Disconnect or STOP, press Esc

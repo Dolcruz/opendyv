@@ -540,7 +540,13 @@ mod wire_command_results {
                 OutgoingResult {
                     command_id: &r.command_id,
                     status: if r.ok { "succeeded" } else { "failed" },
-                    code: (!r.ok).then_some(r.error.as_deref()).flatten().filter(|s| !s.is_empty()),
+                    // Keep the detailed reason local. Skydive requires a code on denial.
+                    code: match (r.ok, r.output.as_deref()) {
+                        (true, _) => None,
+                        (false, Some("denied")) => Some("confirmation_denied"),
+                        (false, Some("confirmation_cancelled")) => Some("confirmation_cancelled"),
+                        (false, _) => r.error.as_deref().filter(|s| !s.is_empty()),
+                    },
                     output,
                 }
             })
@@ -882,6 +888,24 @@ mod tests {
             ServerEvent::parse_wire(mem_inline).unwrap(),
             ServerEvent::MemoryUpdate { update: Some(_), chunk: None }
         ));
+    }
+
+    #[test]
+    fn confirmation_failure_does_not_send_diagnostic_prose_as_a_code() {
+        let result = CommandExecutionResult {
+            command_id: "cf".into(),
+            ok: false,
+            error: Some("confirmation denied: non-interactive stdin".into()),
+            output: Some("denied".into()),
+            timing: None,
+        };
+        let wire = serde_json::to_value(ClientEvent::command_results(vec![result])).unwrap();
+        assert_eq!(
+            wire["results"][0],
+            serde_json::json!({
+                "command_id":"cf", "status":"failed", "code":"confirmation_denied"
+            })
+        );
     }
 
     #[test]
