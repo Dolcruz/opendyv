@@ -2,13 +2,15 @@
 
 An unofficial Windows preview of [OpenDyv](https://github.com/OttoOps/opendyv), based on v0.17.0. A floating voice controller for OpenAI Skydive, with a German interface, live microphone level, keyboard controls and hardware-accelerated screen sharing.
 
-[Download the portable Windows x64 preview](https://github.com/Dolcruz/opendyv/releases/tag/windows-preview.1) · [Watch the demo](https://github.com/Dolcruz/opendyv/releases/download/windows-preview.1/OpenDyv-Windows.mp4) · [Implementation notes](windows/README.md)
+[Download the portable Windows x64 preview](https://github.com/Dolcruz/opendyv/releases/tag/windows-preview.2) · [Watch the demo](https://github.com/Dolcruz/opendyv/releases/download/windows-preview.1/OpenDyv-Windows.mp4) · [Implementation notes](windows/README.md)
 
 ![OpenDyv floating voice controller in test mode](assets/windows/controls.png)
 
 Extract the ZIP and open **OpenDyv.cmd**. You need an eligible ChatGPT account with Skydive access. Use an existing Codex sign-in or run `opendyv.exe auth login` in the extracted folder. No API key is required. This client cannot grant access to the service.
 
-Open the arrow and select **Testmodus** before your first session. Starting a session transmits the selected screen and microphone audio to OpenAI. Test mode simulates input but still shares media. With test mode off, Skydive can operate your desktop. Close private windows before starting. Use **Stopp** or **Ctrl+Alt+F10** to end the session.
+Open the arrow to choose **Alle Bildschirme** for a single panoramic view of every connected monitor. Leave it unchecked to share only the primary display.
+
+Select **Testmodus** before your first session. Starting a session transmits the selected screen and microphone audio to OpenAI. Test mode simulates input but still shares media. With test mode off, Skydive can operate your desktop. Close private windows before starting. Use **Stopp** or **Ctrl+Alt+F10** to end the session.
 
 This branch includes prototype code. The upstream installation and update commands below install the original client and can replace this build. For this fork, use the Windows preview link above or build from the `windows` branch.
 

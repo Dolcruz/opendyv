@@ -11,6 +11,8 @@ use openh264::formats::{RgbaSliceU8, YUVBuffer};
 use crate::PlatformError;
 use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo};
 
+#[cfg(windows)]
+mod desktop;
 #[cfg(target_os = "linux")]
 mod wayland_pipewire;
 #[cfg(windows)]

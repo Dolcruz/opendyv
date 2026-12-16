@@ -363,6 +363,29 @@ fn windows_has_vk_mapping(c: char) -> bool {
 
 impl InputDriver for Enigo {
     fn move_mouse(&mut self, x: i32, y: i32, coordinate: Coordinate) -> Result<(), PlatformError> {
+        #[cfg(windows)]
+        if coordinate == Coordinate::Abs {
+            use windows::Win32::{
+                Foundation::POINT,
+                Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint},
+                UI::WindowsAndMessaging::{GetPhysicalCursorPos, SetPhysicalCursorPos},
+            };
+            let error = |e: windows::core::Error| PlatformError::Input(e.to_string());
+            // Enigo normalizes against the primary screen. Use signed physical coordinates
+            // and reject gaps before Windows can snap a click to a neighbouring monitor.
+            let mut actual = POINT::default();
+            unsafe {
+                if MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL).0.is_null() {
+                    return Err(PlatformError::Input("Target outside connected monitors".into()));
+                }
+                SetPhysicalCursorPos(x, y).map_err(error)?;
+                GetPhysicalCursorPos(&mut actual).map_err(error)?;
+            }
+            if (actual.x, actual.y) != (x, y) {
+                return Err(PlatformError::Input("Cursor target was clipped".into()));
+            }
+            return Ok(());
+        }
         Mouse::move_mouse(self, x, y, coordinate).map_err(|e| PlatformError::Input(e.to_string()))
     }
 
@@ -942,6 +965,14 @@ pub struct DesktopCommandExecutor {
 
 impl DesktopCommandExecutor {
     pub fn new(config: ExecutorConfig, overlay: Arc<OverlayState>) -> Result<Self, PlatformError> {
+        Self::new_for_layout(config, overlay, None)
+    }
+
+    pub fn new_for_layout(
+        config: ExecutorConfig,
+        overlay: Arc<OverlayState>,
+        _desktop: Option<crate::DisplayDiscovery>,
+    ) -> Result<Self, PlatformError> {
         let server = detect_display_server();
         let backend = if config.dry_run {
             InputBackendKind::DryRun
@@ -953,7 +984,20 @@ impl DesktopCommandExecutor {
         #[cfg(target_os = "linux")]
         let discover = linux_input_discovery(DisplayWarnings::discover);
         #[cfg(not(target_os = "linux"))]
-        let discover = Arc::new(crate::list_displays_detailed);
+        let discover: DiscoverDisplays = Arc::new(crate::list_displays_detailed);
+        #[cfg(windows)]
+        let discover: DiscoverDisplays = if let Some(layout) = _desktop {
+            let bounds = layout.desktop_bounds()?;
+            if bounds != config.display {
+                return Err(PlatformError::Input("Mismatched desktop".into()));
+            }
+            Arc::new(move || {
+                layout.check_desktop(&crate::list_displays_detailed()?)?;
+                Ok(crate::DisplayDiscovery::with_authority(vec![bounds.clone()], layout.coordinate_space, true))
+            })
+        } else {
+            discover
+        };
         Self::new_with_resolved_backend(config, server, backend, overlay, factory, coord_mode, discover)
     }
 

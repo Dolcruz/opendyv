@@ -14,6 +14,14 @@ The toolbar stays at the top of the primary monitor when opened. Drag the logo t
 
 Start the client manually with `opendyv.exe gui --dry-run` to lock test mode on. The portable launcher uses normal WebRTC discovery. On networks with a working direct route, `opendyv.exe gui --no-ice-servers` skips external STUN discovery. Some networks require it. No VPN is configured by the launcher.
 
+## Share multiple monitors
+
+Open the arrow before starting a session. **Alle Bildschirme** shares every monitor in the Windows extended desktop as one video stream. The default after launching is the primary screen. The selection remains active across sessions until you uncheck it or exit the app. The portable launcher and CLI default to one screen.
+
+Positions match Windows Display Settings, including negative coordinates and vertical offsets. Empty regions render black. Absolute pointer targets in these gaps are rejected. A changed layout invalidates the selection. Stop, uncheck the box, then select it again to bind the new arrangement.
+
+All-screen mode uses the available H.264 Level 3.1 budget across the whole desktop instead of the single-screen 1280-pixel width target. For example, a 7040×1440 desktop encodes to 2116×432 at 12 fps. All monitors appear together, so small text may be difficult to read. Use the main screen alone for detailed text. Close sensitive windows on all screens before starting, even in test mode.
+
 ## Build from source
 
 Use Windows x64, the Rust MSVC toolchain, Visual Studio C++ build tools and the Windows SDK. Run from the root of this branch.
@@ -30,7 +38,7 @@ cargo build --locked --release --bin opendyv
 * Inspect responses omit local diagnostics that the server rejected. Declined requests use the stable error code `confirmation_denied`. Missing capture clocks no longer produce epoch-sized latency reports.
 * Windows uses Desktop Duplication on supported unrotated monitors. It checks the selected display before and after capture. An unchanged desktop reuses the converted frame. Loss of the duplication session ends capture. Restart after switching displays. When duplication is unavailable at startup, capture uses xcap.
 * SIMD bilinear scaling precedes I420 conversion. On supported x64 NVIDIA systems the encoder uses H.264 Constrained Baseline with zero frame reordering. A fresh OpenH264 decoder checks forced IDRs. The software encoder takes over if NVENC cannot initialize, announces an incompatible profile or fails the keyframe check. Other encode errors surface to the session. This is not a zero-copy pipeline.
-* Default Windows target is 12 fps with a maximum width of 1280 pixels and H.264 Level 3.1 constraints. The 16:9 test output was 1280×720. The encoder requests a keyframe every two seconds and on recovery. The target bitrate scales with picture size and frame rate.
+* Single-screen Windows target is 12 fps with a maximum width of 1280 pixels and H.264 Level 3.1 constraints. The 16:9 test output was 1280×720. The encoder requests a keyframe every two seconds and on recovery. The target bitrate scales with picture size and frame rate.
 
 ## Measurements
 

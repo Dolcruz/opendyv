@@ -110,6 +110,7 @@ pub(super) struct Session {
     pub overlay: Arc<OverlayState>,
     pub view: View,
     pub dry_run: bool,
+    pub desktop: Option<opendyv_platform::DisplayDiscovery>,
 }
 
 impl Session {
@@ -117,6 +118,7 @@ impl Session {
         Self {
             microphone: Arc::default(),
             dry_run: options.dry_run,
+            desktop: None,
             options,
             worker: None,
             overlay: Arc::default(),
@@ -220,6 +222,7 @@ impl Session {
         let (updates, rx) = watch::channel(self.view.clone());
         let publisher = Publisher { updates, ctx: ctx.clone() };
         let overlay = self.overlay.clone();
+        let desktop = self.desktop.clone();
         let microphone = self.microphone.clone();
         microphone.receiving.store(false, std::sync::atomic::Ordering::Release);
         microphone.take_peak();
@@ -229,7 +232,7 @@ impl Session {
                 publisher.updates.send_modify(|view| view.apply(event));
                 publisher.ctx.request_repaint();
             });
-            let hooks = SessionHooks { overlay, input, observe, microphone };
+            let hooks = SessionHooks { desktop, overlay, input, observe, microphone };
             runtime.block_on(run_with_hooks(options, credentials, Some(hooks), async {
                 let _ = stopped.await;
             }))

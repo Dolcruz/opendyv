@@ -72,6 +72,7 @@ pub enum SessionEvent {
 type Observer = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 
 pub struct SessionHooks {
+    pub desktop: Option<DisplayDiscovery>,
     pub microphone: Arc<opendyv_platform::audio::Microphone>,
     pub overlay: Arc<OverlayState>,
     pub input: mpsc::Receiver<StdinLine>,
@@ -416,8 +417,18 @@ struct SessionCapture {
 }
 
 impl SessionCapture {
-    fn open(display: DisplayInfo, max_width: u32, fps: u32, cancel: &AtomicBool) -> Result<Self, PlatformError> {
-        let video = H264ScreenCapturer::open_display_cancellable(&display, max_width, fps, Some(cancel))?;
+    fn open(
+        display: DisplayInfo,
+        _desktop: Option<DisplayDiscovery>,
+        max_width: u32,
+        fps: u32,
+        cancel: &AtomicBool,
+    ) -> Result<Self, PlatformError> {
+        let video = match _desktop {
+            #[cfg(windows)]
+            Some(layout) => H264ScreenCapturer::open_desktop(layout, fps, Some(cancel))?,
+            _ => H264ScreenCapturer::open_display_cancellable(&display, max_width, fps, Some(cancel))?,
+        };
         let mut capture = Self { video, display };
         capture.frame(cancel)?;
         capture.video.request_keyframe();
@@ -3984,10 +3995,17 @@ pub async fn run_with_hooks(
 
     let detected_backend = (!opts.dry_run).then(|| detect_input_backend(detect_display_server()));
     let primary = session_display(detected_backend, opts.no_video, list_displays_detailed())?;
+    let desktop = hooks.as_ref().and_then(|h| h.desktop.clone());
+    #[cfg(windows)]
+    let primary = match &desktop {
+        Some(layout) => layout.desktop_bounds()?,
+        None => primary,
+    };
     let overlay = hooks.as_ref().map(|hooks| hooks.overlay.clone()).unwrap_or_default();
-    let executor = DesktopCommandExecutor::new(
+    let executor = DesktopCommandExecutor::new_for_layout(
         ExecutorConfig { dry_run: opts.dry_run, display: primary.clone(), force_backend: detected_backend },
         Arc::clone(&overlay),
+        desktop.clone(),
     )?;
 
     info!(
@@ -4027,7 +4045,7 @@ pub async fn run_with_hooks(
         opts.no_video,
         Duration::from_secs_f64(1.0 / f64::from(fps)),
         frame_tx,
-        move |cancel| SessionCapture::open(primary, opts.max_width, fps, cancel),
+        move |cancel| SessionCapture::open(primary, desktop, opts.max_width, fps, cancel),
         async |shutdown| {
             SkydiveSession::connect_cancellable(&creds, cfg, shutdown)
                 .await

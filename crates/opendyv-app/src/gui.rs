@@ -165,6 +165,17 @@ impl OpenDyvGui {
             ("Bestätigung", amber)
         } else if failed {
             ("Fehler", coral)
+        } else if self.session.desktop.is_some() && !dry {
+            (
+                if connected {
+                    "Alle aktiv"
+                } else if active {
+                    "Verbinde…"
+                } else {
+                    "Alle Monitore"
+                },
+                amber,
+            )
         } else if connected && dry {
             ("Test aktiv", blue)
         } else if connected {
@@ -384,6 +395,29 @@ impl OpenDyvGui {
         ui.horizontal(|ui| {
             ui.add_enabled(self.session.can_change_mode(), egui::Checkbox::new(&mut self.session.dry_run, "Testmodus"))
                 .on_hover_text("Simuliert Maus und Tastatur. Bildschirm und Audio werden weiterhin geteilt.");
+            #[cfg(windows)]
+            if !self.session.options.no_video {
+                let mut all = self.session.desktop.is_some();
+                if ui
+                    .add_enabled(!active, egui::Checkbox::new(&mut all, "Alle Bildschirme"))
+                    .on_hover_text("Teilt alle angeschlossenen Monitore. Ohne Haken nur den Hauptbildschirm.")
+                    .changed()
+                {
+                    if all {
+                        match opendyv_platform::list_displays_detailed()
+                            .and_then(|layout| layout.desktop_bounds().map(|_| layout))
+                        {
+                            Ok(layout) => {
+                                self.session.desktop = Some(layout);
+                                self.error = None;
+                            }
+                            Err(e) => self.error = Some(e.to_string()),
+                        }
+                    } else {
+                        self.session.desktop = None;
+                    }
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let opts = &self.session.options;
                 let video = if opts.no_video { "Video aus".into() } else { format!("{} FPS", opts.fps.max(1)) };

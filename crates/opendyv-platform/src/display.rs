@@ -78,6 +78,61 @@ pub struct DisplayDiscovery {
     pub(crate) wayland_hidpi_geometry_authoritative: bool,
 }
 
+#[cfg(windows)]
+impl DisplayDiscovery {
+    /// The selected virtual desktop, in signed Windows physical pixels.
+    pub fn desktop_bounds(&self) -> Result<DisplayInfo, PlatformError> {
+        self.require_authoritative_layout()?;
+        let first = self.displays.first().ok_or(PlatformError::NoDisplay)?;
+        let (mut x, mut y, mut right, mut bottom) = (first.x, first.y, first.x, first.y);
+        let invalid = || PlatformError::Capture("Ambiguous or invalid Windows desktop layout".into());
+        if self.coordinate_space != DisplayCoordinateSpace::Physical {
+            return Err(invalid());
+        }
+        for (i, d) in self.displays.iter().enumerate() {
+            let r = d.x.checked_add_unsigned(d.width).ok_or_else(invalid)?;
+            let b = d.y.checked_add_unsigned(d.height).ok_or_else(invalid)?;
+            if d.width == 0
+                || d.height == 0
+                || self.displays[..i].iter().any(|p| {
+                    p.id == d.id
+                        || (p.x < r
+                            && p.y < b
+                            && p.x.saturating_add_unsigned(p.width) > d.x
+                            && p.y.saturating_add_unsigned(p.height) > d.y)
+                })
+            {
+                return Err(invalid());
+            }
+            x = x.min(d.x);
+            y = y.min(d.y);
+            right = right.max(r);
+            bottom = bottom.max(b);
+        }
+        Ok(DisplayInfo {
+            id: 0,
+            name: "Windows desktop".into(),
+            x,
+            y,
+            width: right.abs_diff(x),
+            height: bottom.abs_diff(y),
+            scale_factor: 1.,
+            is_primary: true,
+        })
+    }
+
+    pub fn check_desktop(&self, live: &Self) -> Result<(), PlatformError> {
+        live.require_authoritative_layout()?;
+        if self.coordinate_space != live.coordinate_space
+            || self.displays.len() != live.displays.len()
+            || !self.displays.iter().all(|d| live.displays.contains(d))
+        {
+            return Err(PlatformError::Capture("Bildschirme geändert. Bitte erneut auswählen.".into()));
+        }
+        Ok(())
+    }
+}
+
 impl DisplayDiscovery {
     /// Creates an empty, non-authoritative discovery snapshot for the given coordinate space.
     pub fn empty(coordinate_space: DisplayCoordinateSpace) -> Self {
