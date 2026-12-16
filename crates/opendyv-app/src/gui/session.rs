@@ -103,7 +103,8 @@ struct Worker {
 }
 
 pub(super) struct Session {
-    options: RunOptions,
+    pub options: RunOptions,
+    pub microphone: Arc<opendyv_platform::audio::Microphone>,
     worker: Option<Worker>,
     pub overlay: Arc<OverlayState>,
     pub view: View,
@@ -112,7 +113,14 @@ pub(super) struct Session {
 
 impl Session {
     pub fn new(options: RunOptions) -> Self {
-        Self { dry_run: options.dry_run, options, worker: None, overlay: Arc::default(), view: View::default() }
+        Self {
+            microphone: Arc::default(),
+            dry_run: options.dry_run,
+            options,
+            worker: None,
+            overlay: Arc::default(),
+            view: View::default(),
+        }
     }
 
     pub fn active(&self) -> bool {
@@ -211,13 +219,16 @@ impl Session {
         let (updates, rx) = watch::channel(View::default());
         let publisher = Publisher { updates, ctx: ctx.clone() };
         let overlay = self.overlay.clone();
+        let microphone = self.microphone.clone();
+        microphone.receiving.store(false, std::sync::atomic::Ordering::Release);
+        microphone.take_peak();
         let runtime = tokio::runtime::Handle::current();
         let thread = thread::Builder::new().name("opendyv-session".into()).spawn(move || {
             let observe = Arc::new(move |event| {
                 publisher.updates.send_modify(|view| view.apply(event));
                 publisher.ctx.request_repaint();
             });
-            let hooks = SessionHooks { overlay, input, observe };
+            let hooks = SessionHooks { overlay, input, observe, microphone };
             runtime.block_on(run_with_hooks(options, credentials, Some(hooks), async {
                 let _ = stopped.await;
             }))

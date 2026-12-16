@@ -72,6 +72,7 @@ pub enum SessionEvent {
 type Observer = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 
 pub struct SessionHooks {
+    pub microphone: Arc<opendyv_platform::audio::Microphone>,
     pub overlay: Arc<OverlayState>,
     pub input: mpsc::Receiver<StdinLine>,
     pub observe: Observer,
@@ -4063,13 +4064,18 @@ pub async fn run_with_hooks(
     }
 
     let clear_epoch_atomic = session.audio_clear_epoch_atomic();
+    let microphone = hooks.as_ref().map(|h| h.microphone.clone());
     let audio = start_session_audio_with(
         !opts.no_audio && negotiated_audio.send,
         !opts.no_audio && negotiated_audio.recv,
         session.take_audio_receiver(),
         session.audio_clear_watcher(),
         move |cancel| {
-            AudioCaptureStream::start_default_cancellable(cancel).map(|(stream, rx)| {
+            AudioCaptureStream::start_cancellable(
+                opendyv_platform::AudioCaptureConfig { microphone, ..Default::default() },
+                cancel,
+            )
+            .map(|(stream, rx)| {
                 let format = stream.format().clone();
                 (stream, rx, format)
             })

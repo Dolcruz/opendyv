@@ -1,11 +1,13 @@
 mod session;
+#[cfg(windows)]
+mod shortcuts;
 
 use anyhow::Result;
 use eframe::egui;
 
 use opendyv_auth::resolve_credentials;
 use opendyv_platform::{
-    DisplayServer, InputBackendKind, OverlayDrawable, detect_display_server, detect_input_backend,
+    DisplayServer, OverlayDrawable, detect_display_server,
     overlay::{OverlayStyle, normalized},
 };
 use opendyv_protocol::{CommandPoint, MAX_EVENT_BYTES};
@@ -46,7 +48,15 @@ struct OpenDyvGui {
     prompt: String,
     session: Session,
     server: DisplayServer,
-    backend: InputBackendKind,
+    #[cfg(windows)]
+    shortcuts: Option<shortcuts::Shortcuts>,
+    #[cfg(windows)]
+    devices: Vec<(String, String)>,
+    expanded: bool,
+    annotations: bool,
+    level: f32,
+    height: f32,
+    had_error: bool,
     error: Option<String>,
     revision: u64,
     drawables: Vec<OverlayDrawable>,
@@ -57,13 +67,21 @@ impl OpenDyvGui {
     fn new(icon: egui::TextureHandle, mut options: RunOptions, ctx: &egui::Context) -> Self {
         let initial = options.initial_prompt.take();
         let server = detect_display_server();
-        let backend = if options.dry_run { InputBackendKind::DryRun } else { detect_input_backend(server) };
+
         let mut app = Self {
             icon,
             prompt: String::new(),
             session: Session::new(options),
             server,
-            backend,
+            #[cfg(windows)]
+            shortcuts: None,
+            #[cfg(windows)]
+            devices: vec![],
+            expanded: false,
+            annotations: false,
+            level: 0.,
+            height: COMPACT,
+            had_error: false,
             error: None,
             revision: 0,
             drawables: Vec::new(),
@@ -85,8 +103,7 @@ impl OpenDyvGui {
 
     fn preview(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.strong("Annotations");
-            if ui.add_enabled(self.ready(), egui::Button::new("Clear").small()).clicked() {
+            if ui.add_enabled(self.ready(), egui::Button::new("Löschen").small()).clicked() {
                 self.error =
                     self.session.submit(ui.ctx(), Some("/clear"), resolve_credentials()).err().map(|e| e.to_string());
             }
@@ -121,68 +138,227 @@ impl OpenDyvGui {
         !self.session.active() || (self.session.view.connected && !self.session.stopping())
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui) {
-        let active = self.session.active();
-        let stopping = self.session.stopping();
-        let state = if stopping {
-            "Stopping"
-        } else if self.session.view.connected {
-            "Connected"
-        } else if active {
-            "Connecting"
-        } else {
-            "Disconnected"
+    fn bar(&mut self, ui: &mut egui::Ui) {
+        use egui::{
+            Align2, Color32 as C, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, ViewportCommand as V, pos2, vec2,
         };
-        ui.horizontal(|ui| {
-            ui.image((self.icon.id(), egui::Vec2::splat(24.0)));
-            ui.heading("opendyv");
-            ui.label(state);
+        use std::sync::atomic::Ordering;
+        let active = self.session.active();
+        let busy = self.session.stopping();
+        let view = &self.session.view;
+        let connected = view.connected && !busy;
+        let confirm = view.confirmation.is_some();
+        let muted = self.session.microphone.muted.load(Ordering::Acquire);
+        let off = self.session.options.no_audio;
+        let receiving = self.session.microphone.receiving.load(Ordering::Acquire);
+        let failed = self.error.is_some() || view.error.is_some();
+        let dry = self.session.dry_run;
+        let accent = C::from_rgb(100, 227, 198);
+        let blue = C::from_rgb(123, 183, 255);
+        let amber = C::from_rgb(255, 196, 112);
+        let coral = C::from_rgb(255, 119, 130);
+        let white = C::from_rgb(239, 244, 255);
+        let dim = C::from_rgb(166, 179, 202);
+        let (label, tint) = if busy {
+            ("Beende…", dim)
+        } else if confirm {
+            ("Bestätigung", amber)
+        } else if failed {
+            ("Fehler", coral)
+        } else if connected && dry {
+            ("Test aktiv", blue)
+        } else if connected {
+            ("Steuerung", accent)
+        } else if active {
+            ("Verbinde…", blue)
+        } else if dry {
+            ("Testmodus", blue)
+        } else {
+            ("Bereit", dim)
+        };
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::hover());
+        let p = ui.painter().clone();
+        let at = |x: f32, y: f32| bar.left_center() + vec2(x, y);
+        let drag = ui.interact(Rect::from_min_max(bar.min, at(222., 22.)), ui.scope_id().with("drag"), Sense::drag());
+        if drag.drag_started() {
+            ui.ctx().send_viewport_cmd(V::StartDrag);
+        }
+        p.image(
+            self.icon.id(),
+            Rect::from_center_size(at(23., 0.), vec2(34., 34.)),
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            C::WHITE,
+        );
+        p.text(at(51., -9.), Align2::LEFT_CENTER, "OpenDyv", FontId::proportional(17.), white);
+        p.circle_filled(at(55., 10.), 3., tint);
+        p.text(at(64., 10.), Align2::LEFT_CENTER, label, FontId::proportional(12.), tint);
+        let mic = &self.session.microphone;
+        if connected && !off && !muted {
+            self.level = (self.level * 0.78).max(mic.take_peak().sqrt());
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32(1. / 30.));
+        } else {
+            self.level = 0.;
+            mic.take_peak();
+        }
+        let wave = if muted || off {
+            C::from_gray(85)
+        } else if connected {
+            accent
+        } else {
+            blue
+        };
+        for (i, h) in [3., 6., 10., 5., 9., 14., 7., 4., 11., 7., 5., 9., 4., 6., 3.].into_iter().enumerate() {
+            let half = if muted || off {
+                1.
+            } else if connected {
+                1. + h * self.level * 1.5
+            } else {
+                h * 0.64
+            };
+            let x = 151. + 4.5 * i as f32;
+            p.line_segment([at(x, -half), at(x, half)], Stroke::new(2.4, wave));
+        }
+        let hit = |id: &str, x: f32, w: f32, tip: &str| {
+            let rect = Rect::from_center_size(at(x, 0.), vec2(w, 36.));
+            ui.interact(rect, ui.scope_id().with(id), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip)
+        };
+        let audio = hit(
+            "mic",
+            242.,
+            36.,
+            if off {
+                "Audio deaktiviert"
+            } else if muted {
+                "Mikrofon einschalten"
+            } else if connected && !receiving {
+                "Noch kein Mikrofonsignal"
+            } else {
+                "Mikrofon stummschalten"
+            },
+        );
+        let hover = C::from_rgb(55, 65, 85);
+        let tile = C::from_rgb(35, 42, 57);
+        p.rect_filled(audio.rect, 18, if audio.hovered() { hover } else { tile });
+        let mic_tint = if off {
+            dim
+        } else if muted {
+            coral
+        } else if connected && !receiving {
+            amber
+        } else {
+            white
+        };
+        let stroke = Stroke::new(1.6, mic_tint);
+        p.rect_stroke(Rect::from_center_size(at(242., -3.), vec2(7., 12.)), 4, stroke, StrokeKind::Middle);
+        p.add(egui::Shape::line(
+            (0..=16)
+                .map(|i| {
+                    let a = std::f32::consts::PI * i as f32 / 16.;
+                    at(242. + 7. * a.cos(), 7. * a.sin())
+                })
+                .collect(),
+            stroke,
+        ));
+        p.line_segment([at(242., 7.), at(242., 10.)], stroke);
+        if muted || off {
+            let slash = [at(233., -9.), at(251., 9.)];
+            p.line_segment(slash, Stroke::new(4., tile));
+            p.line_segment(slash, stroke);
+        }
+        if audio.clicked() && !off {
+            mic.muted.store(!muted, Ordering::Release);
+        }
+        let action = hit(
+            if active { "stop" } else { "start" },
+            321.,
+            104.,
             if active {
-                if ui.add_enabled(!stopping, egui::Button::new("Disconnect")).clicked() {
-                    self.session.stop();
-                }
-            } else if ui.button("Connect").clicked() {
+                "Sitzung beenden · Esc im Fenster"
+            } else if dry {
+                "Bildschirm teilen, Eingaben simulieren"
+            } else {
+                "Bildschirm teilen und Steuerung erlauben"
+            },
+        );
+        let bg = if busy {
+            dim
+        } else if active {
+            coral
+        } else {
+            accent
+        };
+        let ink = C::from_rgb(10, 24, 33);
+        p.rect_filled(action.rect, 18, if action.hovered() { bg.gamma_multiply(0.87) } else { bg });
+        if active {
+            p.rect_filled(Rect::from_center_size(at(296., 0.), vec2(10., 10.)), 2, ink);
+        } else {
+            p.add(egui::Shape::convex_polygon(vec![at(289., -6.), at(289., 6.), at(299., 0.)], ink, Stroke::NONE));
+        }
+        p.text(
+            at(331., 0.),
+            Align2::CENTER_CENTER,
+            if active { "Stopp" } else { "Starten" },
+            FontId::proportional(15.),
+            ink,
+        );
+        let more = hit("more", 399., 36., "Eingabe und Details");
+        if more.hovered() || self.expanded {
+            p.rect_filled(more.rect, 18, tile);
+        }
+        let sign = if self.expanded || confirm { -1. } else { 1. };
+        p.add(egui::Shape::line(
+            vec![at(394., -2. * sign), at(399., 3. * sign), at(404., -2. * sign)],
+            Stroke::new(1.8, white),
+        ));
+        if more.clicked() && !confirm {
+            self.expanded = !self.expanded;
+        }
+        let close = hit("close", 436., 32., "OpenDyv schließen");
+        if close.hovered() {
+            p.rect_filled(close.rect, 16, tile);
+        }
+        for d in [-5., 5.] {
+            p.line_segment([at(431., d), at(441., -d)], Stroke::new(1.6, dim));
+        }
+        if close.clicked() {
+            ui.ctx().send_viewport_cmd(V::Close);
+        }
+        if action.clicked() && !busy {
+            if active {
+                self.session.stop();
+            } else {
                 self.error = self.session.submit(ui.ctx(), None, resolve_credentials()).err().map(|e| e.to_string());
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let stop = egui::Button::new(egui::RichText::new("STOP (Esc)").strong().color(egui::Color32::WHITE))
-                    .fill(egui::Color32::from_rgb(172, 35, 42));
-                if ui.add_enabled(active && !stopping, stop).clicked() {
-                    self.session.stop();
-                }
-            });
-        });
-        ui.horizontal(|ui| {
-            ui.add_enabled(self.session.can_change_mode(), egui::Checkbox::new(&mut self.session.dry_run, "Dry run"))
-                .on_hover_text("Disables desktop input. Video and audio use the launch flags.");
-            let (mode, color) = if self.session.dry_run {
-                ("DRY RUN", egui::Color32::LIGHT_BLUE)
-            } else {
-                ("LIVE CONTROL", egui::Color32::LIGHT_RED)
-            };
-            ui.colored_label(color, egui::RichText::new(mode).strong());
-            let backend = if self.session.dry_run {
-                InputBackendKind::DryRun
-            } else if active {
-                self.session.view.target.map_or(self.backend, |(_, backend)| backend)
-            } else {
-                self.backend
-            };
-            ui.small(format!("{:?} / {backend:?}", self.server));
-        });
+        }
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        use egui::{Color32 as C, RichText as R, vec2};
+        let active = self.session.active();
+        let accent = C::from_rgb(100, 227, 198);
         if let Some(request) = &self.session.view.confirmation {
             ui.push_id(std::sync::Arc::as_ptr(request), |ui| {
-                ui.heading("Allow this action?");
+                ui.heading("Aktion erlauben?");
+                ui.add_space(8.);
+                egui::ScrollArea::vertical().max_height(150.).show(ui, |ui| {
+                    ui.label(&request.prompt);
+                });
+                ui.add_space(10.);
                 ui.horizontal(|ui| {
-                    if ui.button("Deny").clicked() {
+                    if ui.add_sized([115., 34.], egui::Button::new("Ablehnen").corner_radius(10)).clicked() {
                         request.answer(false);
                     }
-                    if ui.button("Allow once").clicked() {
+                    if ui
+                        .add_sized(
+                            [155., 34.],
+                            egui::Button::new(R::new("Einmal erlauben").color(C::BLACK)).fill(accent).corner_radius(10),
+                        )
+                        .clicked()
+                    {
                         request.answer(true);
                     }
-                });
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.label(&request.prompt);
                 });
             });
             return;
@@ -191,29 +367,111 @@ impl OpenDyvGui {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut PromptBuffer(&mut self.prompt))
                     .id(egui::Id::unique(PROMPT_ID))
-                    .hint_text("Ask Skydive about your desktop…")
-                    .desired_width(ui.available_width() - 64.0),
+                    .hint_text("Was soll Skydive tun?")
+                    .margin(egui::Margin::symmetric(12, 10))
+                    .desired_width(ui.available_width() - 115.),
             );
-            let send = ui.add_enabled(self.ready() && !self.prompt.trim().is_empty(), egui::Button::new("Send"));
-            if send.clicked() || (self.ready() && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+            let ready = self.ready();
+            let send = ui.add_enabled(
+                ready && !self.prompt.trim().is_empty(),
+                egui::Button::new("Senden").min_size(vec2(76., 36.)).corner_radius(10),
+            );
+            if send.clicked() || (ready && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                 self.send(ui.ctx());
             }
         });
-        let view = &self.session.view;
-        if let Some(error) = view.error.as_ref().or(self.error.as_ref()) {
-            ui.add(egui::Label::new(egui::RichText::new(error).color(egui::Color32::LIGHT_RED)).truncate());
-        }
-        if active && !view.status.is_empty() {
-            ui.add(egui::Label::new(format!("Status: {}", view.status)).truncate());
-        }
-        if !view.safety.is_empty() {
-            ui.add(egui::Label::new(format!("Safety: {}", view.safety)).truncate());
-        }
-        egui::ScrollArea::vertical().max_height(72.0).stick_to_bottom(true).show(ui, |ui| {
-            for line in &view.log {
-                ui.add(egui::Label::new(egui::RichText::new(line).monospace().size(11.5)).truncate());
-            }
+        ui.add_space(9.);
+        ui.horizontal(|ui| {
+            ui.add_enabled(self.session.can_change_mode(), egui::Checkbox::new(&mut self.session.dry_run, "Testmodus"))
+                .on_hover_text("Simuliert Maus und Tastatur. Bildschirm und Audio werden weiterhin geteilt.");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let opts = &self.session.options;
+                let video = if opts.no_video { "Video aus".into() } else { format!("{} FPS", opts.fps.max(1)) };
+                ui.weak(format!("{:?}   ·   {}", self.server, video));
+            });
         });
+        #[cfg(windows)]
+        if !self.session.options.no_audio {
+            ui.add_space(6.);
+            ui.horizontal(|ui| {
+                ui.label("Mikrofon");
+                let mut chosen = self.session.microphone.device_id.lock().unwrap();
+                let name = match chosen.as_ref() {
+                    None => "Windows-Standard",
+                    Some(id) => self.devices.iter().find(|d| &d.0 == id).map_or("Nicht verfügbar", |d| d.1.as_str()),
+                };
+                ui.add_enabled_ui(!active, |ui| {
+                    egui::ComboBox::from_id_salt("mic_in").width(338.).selected_text(name).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut *chosen, None, "Windows-Standard");
+                        for (id, name) in &self.devices {
+                            ui.selectable_value(&mut *chosen, Some(id.clone()), name);
+                        }
+                    });
+                });
+            });
+        }
+        ui.add_space(7.);
+        let view = &self.session.view;
+        if let Some(err) = view.error.as_ref().or(self.error.as_ref()) {
+            egui::ScrollArea::vertical().id_salt("errors").max_height(64.).show(ui, |ui| {
+                ui.colored_label(C::LIGHT_RED, err);
+            });
+        } else if active && !view.status.is_empty() {
+            ui.add(egui::Label::new(R::new(&view.status).color(accent)).truncate()).on_hover_text(&view.status);
+        } else {
+            let sharing = match (
+                self.session.options.no_video,
+                self.session.options.no_audio
+                    || self.session.microphone.muted.load(std::sync::atomic::Ordering::Acquire),
+            ) {
+                (false, false) => "Bildschirm und Mikrofon",
+                (false, true) => "Bildschirm",
+                (true, false) => "Mikrofon",
+                (true, true) => "Keine Medien",
+            };
+            let mode = if self.session.dry_run { "ohne Eingaben" } else { "mit Steuerung" };
+            ui.weak(format!("{} · {mode} · {sharing}", if active { "Sitzung" } else { "Beim Start" }));
+        }
+        ui.add_space(9.);
+        ui.separator();
+        ui.add_space(6.);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.annotations, false, "Aktivität");
+            ui.selectable_value(&mut self.annotations, true, "Markierungen");
+        });
+        ui.add_space(5.);
+        if self.annotations {
+            self.preview(ui);
+        } else if view.log.is_empty() {
+            #[cfg(windows)]
+            if let Some(keys) = &self.shortcuts {
+                ui.add_space(8.);
+                for (label, key, registered) in [
+                    ("Texteingabe öffnen", "Strg + Alt + F9", keys.focus),
+                    ("Sitzung stoppen", "Strg + Alt + F10", keys.stop),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.weak(label);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if registered {
+                                ui.label(R::new(key).size(13.).color(accent));
+                            } else {
+                                ui.colored_label(C::LIGHT_RED, "Tastenkürzel belegt");
+                            }
+                        });
+                    });
+                    ui.add_space(4.);
+                }
+            }
+            ui.weak("Zum Verschieben am Logo ziehen.");
+        } else {
+            egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                for line in &view.log {
+                    let color = if line.contains("ok=false") { C::LIGHT_RED } else { C::from_rgb(193, 205, 226) };
+                    ui.label(R::new(line).monospace().size(12.).color(color));
+                }
+            });
+        }
     }
 }
 
@@ -351,10 +609,15 @@ fn paint_annotations(
     counts
 }
 
+const WIDTH: f32 = 478.;
+const COMPACT: f32 = 66.;
+const EXPANDED: f32 = 396.;
+
 fn launcher_viewport(server: DisplayServer) -> egui::ViewportBuilder {
     let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([560.0, 400.0])
-        .with_min_inner_size([500.0, 320.0])
+        .with_inner_size([WIDTH, COMPACT])
+        .with_resizable(false)
+        .with_decorations(false)
         .with_title("opendyv - Skydive Launcher");
     match server {
         DisplayServer::Wayland | DisplayServer::Headless => viewport,
@@ -370,6 +633,33 @@ impl eframe::App for OpenDyvGui {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.session.poll(ctx);
+        #[cfg(windows)]
+        if let Some(keys) = &self.shortcuts {
+            if keys.take_stop() {
+                self.session.stop();
+            }
+            if keys.take_focus() && self.session.view.confirmation.is_none() {
+                self.expanded = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.memory_mut(|m| m.request_focus(egui::Id::unique(PROMPT_ID)));
+            }
+        }
+        let failed = self.session.view.error.is_some() || self.error.is_some();
+        if failed && !self.had_error {
+            self.expanded = true;
+        }
+        self.had_error = failed;
+        let h = if self.expanded || self.session.view.confirmation.is_some() { EXPANDED } else { COMPACT };
+        if h != self.height {
+            #[cfg(windows)]
+            if h == EXPANDED && !self.session.active() {
+                self.devices = opendyv_platform::audio::microphone_devices();
+            }
+            self.height = h;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(WIDTH, h)));
+            ctx.request_repaint();
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -377,19 +667,22 @@ impl eframe::App for OpenDyvGui {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        use egui::Color32 as C;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 30, 235))
-                    .corner_radius(egui::CornerRadius::same(16))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(120, 180, 255, 90)))
-                    .inner_margin(egui::Margin::same(14)),
+                    .fill(C::from_rgb(17, 21, 31))
+                    .corner_radius(if self.height == COMPACT { 32 } else { 22 })
+                    .stroke(egui::Stroke::new(1., C::from_rgb(60, 70, 91)))
+                    .inner_margin(egui::Margin::same(10)),
             )
             .show(ui, |ui| {
-                self.controls(ui);
-                ui.add_space(6.0);
-                if self.session.view.confirmation.is_none() {
-                    self.preview(ui);
+                self.bar(ui);
+                if self.height == EXPANDED {
+                    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8., 5.);
+                        self.controls(ui);
+                    });
                 }
             });
     }
@@ -400,15 +693,34 @@ pub fn launch_gui(session_options: RunOptions) -> Result<()> {
     let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
     let options = eframe::NativeOptions {
         viewport: launcher_viewport(detect_display_server()).with_icon(icon),
+        persist_window: false,
         ..Default::default()
     };
     eframe::run_native(
         "opendyv",
         options,
         Box::new(move |cc| {
+            let ctx = &cc.egui_ctx;
+            let mut visuals = egui::Visuals::dark();
+            visuals.override_text_color = Some(egui::Color32::from_rgb(230, 235, 247));
+            visuals.weak_text_color = Some(egui::Color32::from_rgb(164, 177, 201));
+            visuals.extreme_bg_color = egui::Color32::from_rgb(28, 35, 50);
+            visuals.selection.bg_fill = egui::Color32::from_rgb(39, 74, 102);
+            visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(42, 52, 72);
+            visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+            ctx.set_visuals(visuals);
+            if let Some(size) = ctx.input(|i| i.viewport().monitor_size) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                    ((size.x - WIDTH) / 2.).max(0.),
+                    16.,
+                )));
+            }
             let filtering = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
             let texture = cc.egui_ctx.load_texture("opendyv", image, filtering);
-            Ok(Box::new(OpenDyvGui::new(texture, session_options, &cc.egui_ctx)))
+            let app = OpenDyvGui::new(texture, session_options, &cc.egui_ctx);
+            #[cfg(windows)]
+            let app = OpenDyvGui { shortcuts: shortcuts::Shortcuts::register(ctx.clone()), ..app };
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow::anyhow!("failed to start GUI: {e}"))

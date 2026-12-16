@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -81,8 +81,49 @@ pub struct EncodedAudioFrame {
     pub duration: Duration,
 }
 
+#[cfg(windows)]
+pub fn microphone_devices() -> Vec<(String, String)> {
+    let Ok(host) = try_default_host() else { return Vec::new() };
+    let Ok(devices) = host.input_devices() else { return Vec::new() };
+    devices
+        .filter_map(|device| {
+            let id = device.id().ok()?.to_string();
+            let name = device_name(&device)?;
+            (!is_monitor_source(Some(&id), Some(&name))).then_some((id, name))
+        })
+        .collect()
+}
+
+/// Shared level and mute state. No audio samples are sent to the GUI.
+#[derive(Debug, Default)]
+pub struct Microphone {
+    #[cfg(windows)]
+    pub device_id: Mutex<Option<String>>,
+    pub muted: AtomicBool,
+    pub receiving: AtomicBool,
+    peak: AtomicU32,
+}
+
+impl Microphone {
+    pub fn take_peak(&self) -> f32 {
+        f32::from_bits(self.peak.swap(0, Ordering::Relaxed))
+    }
+
+    fn process(&self, samples: &mut [f32]) {
+        self.receiving.store(true, Ordering::Release);
+        if self.muted.load(Ordering::Acquire) {
+            samples.fill(0.0);
+            self.peak.store(0, Ordering::Relaxed);
+        } else {
+            let peak = samples.iter().fold(0.0_f32, |p, x| p.max(x.abs())).min(1.0);
+            self.peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AudioCaptureConfig {
+    pub microphone: Option<Arc<Microphone>>,
     /// Bounded capacity of the outbound encoded Opus frame channel.
     pub channel_capacity: usize,
     /// Timeout for stream preparation (host/device/config query and stream build) and waiting for
@@ -98,7 +139,11 @@ pub struct AudioCaptureConfig {
 
 impl Default for AudioCaptureConfig {
     fn default() -> Self {
-        Self { channel_capacity: DEFAULT_CAPTURE_CHANNEL_CAPACITY, startup_timeout: DEFAULT_STREAM_STARTUP_TIMEOUT }
+        Self {
+            microphone: None,
+            channel_capacity: DEFAULT_CAPTURE_CHANNEL_CAPACITY,
+            startup_timeout: DEFAULT_STREAM_STARTUP_TIMEOUT,
+        }
     }
 }
 
@@ -1273,6 +1318,7 @@ enum StartupPhase {
 }
 
 struct CaptureSignal {
+    microphone: Option<Arc<Microphone>>,
     queue: Mutex<CaptureQueue>,
     condvar: Condvar,
     running: AtomicBool,
@@ -1290,6 +1336,7 @@ impl CaptureSignal {
 
     fn new_with_cancel(external_cancel: Option<Arc<AtomicBool>>) -> Self {
         Self {
+            microphone: None,
             queue: Mutex::new(CaptureQueue { stopped: false, chunks: VecDeque::new(), last_error: None }),
             condvar: Condvar::new(),
             running: AtomicBool::new(true),
@@ -1380,13 +1427,16 @@ impl CaptureSignal {
         Ok(())
     }
 
-    fn push_callback_chunk(&self, stereo_chunk: Vec<f32>) {
+    fn push_callback_chunk(&self, mut stereo_chunk: Vec<f32>) {
         if self.is_cancelled() || !self.running.load(Ordering::Acquire) {
             return;
         }
         self.mark_callback_seen();
         if stereo_chunk.is_empty() {
             return;
+        }
+        if let Some(microphone) = &self.microphone {
+            microphone.process(&mut stereo_chunk);
         }
         if let Ok(mut queue) = self.queue.try_lock() {
             if queue.stopped || self.is_cancelled() {
@@ -1401,6 +1451,9 @@ impl CaptureSignal {
     }
 
     fn fail(&self, message: String) {
+        if let Some(mic) = &self.microphone {
+            mic.receiving.store(false, Ordering::Release);
+        }
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if queue.last_error.is_none() {
             queue.last_error = Some(message);
@@ -1567,7 +1620,9 @@ impl AudioCaptureStream {
             return Err(PlatformError::Audio("audio input startup cancelled".into()));
         }
         let (frame_tx, frame_rx) = mpsc::channel(config.channel_capacity);
-        let signal = Arc::new(CaptureSignal::new_with_cancel(external_cancel));
+        let mut signal = CaptureSignal::new_with_cancel(external_cancel);
+        signal.microphone = config.microphone;
+        let signal = Arc::new(signal);
         let worker_signal = Arc::clone(&signal);
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<AudioStreamFormat, PlatformError>>(1);
 
@@ -4215,7 +4270,21 @@ fn open_default_cpal_input(
     #[cfg(not(target_os = "linux"))]
     let host = try_default_host()?;
     let use_fixed_buffer = host_prefers_fixed_low_latency_buffer(&host);
-    let candidates = collect_input_candidates(&host, readiness_deadline, &|| signal.is_cancelled())?;
+    let default_input = || collect_input_candidates(&host, readiness_deadline, &|| signal.is_cancelled());
+    #[cfg(not(windows))]
+    let candidates = default_input()?;
+    #[cfg(windows)]
+    let candidates = if let Some(id) = signal.microphone.as_ref().and_then(|m| m.device_id.lock().unwrap().clone()) {
+        let device = host
+            .input_devices()
+            .ok()
+            .and_then(|mut devices| devices.find(|d| d.id().is_ok_and(|actual| actual.to_string() == id)))
+            .ok_or_else(|| PlatformError::AudioUnavailable("Selected microphone disconnected".into()))?;
+        let name = device_name(&device);
+        vec![(device, name)]
+    } else {
+        default_input()?
+    };
 
     let (format, stream) = open_candidates_with_cancellation(
         "input",
@@ -4554,6 +4623,22 @@ mod tests {
         out.extend_from_slice(&[0.75, -0.75]);
         assert!(decoder.decode_packet_into(&[0x03, 0x00], &mut out).is_err());
         assert!(out.is_empty(), "decode_packet_into must clear `out` when decoding fails");
+    }
+
+    #[test]
+    fn microphone_mutes_before_queueing_and_measures_only_unmuted_samples() {
+        let mic = Arc::new(Microphone::default());
+        let mut signal = CaptureSignal::new();
+        signal.microphone = Some(mic.clone());
+        mic.muted.store(true, Ordering::Release);
+        signal.push_callback_chunk(vec![-0.6, 0.5]);
+        assert_eq!(signal.queue.lock().unwrap().chunks.pop_front().unwrap(), [0.0, 0.0]);
+        assert_eq!(mic.take_peak(), 0.0);
+        mic.muted.store(false, Ordering::Release);
+        signal.push_callback_chunk(vec![-0.6, 0.5]);
+        assert_eq!(signal.queue.lock().unwrap().chunks.pop_front().unwrap(), [-0.6, 0.5]);
+        assert_eq!(mic.take_peak(), 0.6);
+        assert_eq!(mic.take_peak(), 0.0);
     }
 
     #[test]

@@ -3370,6 +3370,7 @@ dependencies = [
  "pipewire",
  "pulseaudio",
  "reis",
+ "rusty_nvenc",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3378,6 +3379,7 @@ dependencies = [
  "unicode-segmentation",
  "wayland-client",
  "wayland-protocols 0.32.13",
+ "windows 0.62.2",
  "x11rb",
  "xcap",
  "xkbcommon",
@@ -4458,6 +4460,12 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rusty_nvenc"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62f3f2bfd826c53972153bedeab28b696f45755d42b4cacc5228a93194d58e78"
 
 [[package]]
 name = "ryu"
