@@ -514,7 +514,7 @@ impl OpenDyvGui {
                         if let Some(ok) = result {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let status = if !ok {
-                                    "Fehlgeschlagen"
+                                    line.split_once(" -> ok=false · ").map_or("Fehlgeschlagen", |(_, reason)| reason)
                                 } else if view.simulated {
                                     "Simuliert"
                                 } else {
@@ -549,6 +549,7 @@ fn activity(line: &str) -> (&str, Option<bool>) {
         _ => return (line, None),
     };
     let name = match kind {
+        "ink" => "Markierung",
         "move" => "Maus bewegen",
         "click" => "Klicken",
         "drag" => "Ziehen",

@@ -275,6 +275,24 @@ impl EventLoopConfig {
             Some("non_drawing") => " (non-drawing gesture)",
             Some("unsupported_drawing") => " (unsupported drawing)",
             Some("malformed_drawing") => " (malformed drawing)",
+            _ if !result.ok && matches!(kind, CommandKind::Move | CommandKind::Click | CommandKind::Drag) => {
+                let err = result.error.as_deref().unwrap_or_default();
+                if err.contains("Target outside connected monitors") {
+                    " · Monitorlücke"
+                } else if err.contains("Cursor target was clipped") {
+                    " · Ziel verfehlt"
+                } else if err.contains("missing x coordinate") || err.contains("missing y coordinate") {
+                    " · Ziel fehlt"
+                } else if err.contains("ambiguous pointer target") || err.contains("both absolute and relative") {
+                    " · Ziel mehrdeutig"
+                } else if err.contains("cancelled") {
+                    " · Abgebrochen"
+                } else if err.contains("layout changed") || err.contains("Bildschirme geändert") {
+                    " · Monitorwechsel"
+                } else {
+                    " · Eingabefehler"
+                }
+            }
             _ => "",
         };
         let line = format!("[cmd #{seq}] {} -> ok={}{detail}", command_kind_label(kind), result.ok);

@@ -44,6 +44,13 @@ cargo build --locked --release --bin opendyv
 
 On `invalid_event` the launcher shows the last successful DataChannel send, including the number of successful and failed results for a command batch. The server can respond asynchronously. This line is timing context, not proof of which event was rejected. The summary retains no command IDs, key names, prompt content or output and is replaced on the next successful send. Input error details stay local. The generic `execution_failed` fallback has been checked with the local test peer only.
 
+## Pointer targets
+
+Move and click commands accept either separate axes or a point in `at` or `to`.
+Dry runs check the same target format as real input. The activity panel
+shows a short reason when a pointer action fails. Ink events appear as
+“Markierung” and do not move the Windows cursor.
+
 ## Measurements
 
 Run `cargo run --release --locked -p opendyv-platform --example frame_cost` on a non-sensitive desktop. It captures the primary display locally and prints summary statistics. Each setting uses one warm-up frame and four seconds worth of frames. No network or model is involved.

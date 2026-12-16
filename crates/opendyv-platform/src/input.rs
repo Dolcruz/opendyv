@@ -1282,6 +1282,9 @@ impl DesktopCommandExecutor {
         }
 
         if self.config.dry_run || self.backend == InputBackendKind::DryRun {
+            if cmd.kind == CommandKind::Move || (cmd.kind == CommandKind::Click && has_pointer_target(cmd)) {
+                pointer_axes(cmd)?;
+            }
             info!("[dry-run] would execute {}", command_kind_label(&cmd.kind));
             return Ok(Some("dry-run".into()));
         }
@@ -1574,7 +1577,7 @@ fn execute_on_driver(
         CommandKind::Click => {
             let btn = parse_mouse_button(cmd.button.as_deref())?;
             let count = parse_click_count(cmd.action.as_deref());
-            if cmd.x.is_some() || cmd.y.is_some() {
+            if has_pointer_target(cmd) {
                 let (x, y, coord) = resolve_move_target(display, cmd, coord_mode)?;
                 let (tx, ty, target_coord) = checked_move_target_for_driver(driver, x, y, coord, coord_mode, guard)?;
                 driver.move_mouse_cancellable(tx, ty, target_coord, guard)?;
@@ -1798,20 +1801,44 @@ fn resolve_move_target(
     cmd: &CommandBody,
     coord_mode: CoordMode,
 ) -> Result<(i32, i32, Coordinate), PlatformError> {
-    if cmd.relative == Some(true) && cmd.absolute == Some(true) {
-        return Err(PlatformError::Input("command cannot set both absolute and relative coordinates".into()));
-    }
     let (x, y) = resolve_xy(display, cmd, coord_mode)?;
     let coord = if cmd.relative == Some(true) { Coordinate::Rel } else { Coordinate::Abs };
     Ok((x, y, coord))
 }
 
-fn resolve_xy(display: &DisplayInfo, cmd: &CommandBody, coord_mode: CoordMode) -> Result<(i32, i32), PlatformError> {
-    let x = cmd.x.ok_or_else(|| PlatformError::Input("missing x coordinate".into()))?;
-    let y = cmd.y.ok_or_else(|| PlatformError::Input("missing y coordinate".into()))?;
+fn has_pointer_target(cmd: &CommandBody) -> bool {
+    cmd.x.is_some() || cmd.y.is_some() || cmd.at.is_some() || cmd.to.is_some()
+}
+
+// Validate the same target in the simulator and native executor. A partial pair must
+// never be completed from a different field or turned into a click at the cursor.
+fn pointer_axes(cmd: &CommandBody) -> Result<(f64, f64), PlatformError> {
+    if cmd.relative == Some(true) && cmd.absolute == Some(true) {
+        return Err(PlatformError::Input("command cannot set both absolute and relative coordinates".into()));
+    }
+    let point = match cmd.kind {
+        CommandKind::Move | CommandKind::Click => match (cmd.at, cmd.to) {
+            (Some(p), None) | (None, Some(p)) => Some(p),
+            (None, None) => None,
+            _ => return Err(PlatformError::Input("ambiguous pointer target".into())),
+        },
+        _ => None,
+    };
+    let (x, y) = match (cmd.x, cmd.y, point) {
+        (Some(x), Some(y), None) => (x, y),
+        (None, None, Some(p)) if cmd.relative != Some(true) => (p.x, p.y),
+        (_, _, Some(_)) => return Err(PlatformError::Input("ambiguous pointer target".into())),
+        (None, _, None) => return Err(PlatformError::Input("missing x coordinate".into())),
+        (_, None, None) => return Err(PlatformError::Input("missing y coordinate".into())),
+    };
     if !x.is_finite() || !y.is_finite() {
         return Err(PlatformError::Input("non-finite coordinate".into()));
     }
+    Ok((x, y))
+}
+
+fn resolve_xy(display: &DisplayInfo, cmd: &CommandBody, coord_mode: CoordMode) -> Result<(i32, i32), PlatformError> {
+    let (x, y) = pointer_axes(cmd)?;
     if cmd.relative == Some(true) {
         if coord_mode == CoordMode::WaylandYdotoolPhysical {
             #[cfg(any(target_os = "linux", test))]
@@ -2118,6 +2145,35 @@ mod tests {
 
         fn needs_shift_reassert_after_unicode_click(&self) -> bool {
             self.x11_mode && cfg!(all(unix, not(target_os = "macos")))
+        }
+    }
+
+    #[tokio::test]
+    async fn pointer_points_and_axes_share_validation_and_coordinate_mapping() {
+        use opendyv_protocol::CommandPoint;
+        for dry in [false, true] {
+            let (exec, state, _) = mock_executor_with_bounds(dry, false);
+            let mut cmd = CommandBody::empty(CommandKind::Move);
+            cmd.at = Some(CommandPoint { x: 0.5, y: 0.5 });
+            assert!(exec.execute("at", &cmd).await.ok);
+            cmd.to = cmd.at.take();
+            assert!(exec.execute("to", &cmd).await.ok);
+            cmd.x = Some(42.);
+            assert!(!exec.execute("mixed", &cmd).await.ok);
+            cmd.to = None;
+            assert!(!exec.execute("partial", &cmd).await.ok);
+            cmd.x = None;
+            assert!(!exec.execute("empty", &cmd).await.ok);
+            cmd.at = Some(CommandPoint { x: 0.5, y: 0.5 });
+            cmd.relative = Some(true);
+            assert!(!exec.execute("relative-at", &cmd).await.ok);
+            if !dry {
+                let events = &state.lock().unwrap().events;
+                assert_eq!(events.len(), 2);
+                for e in events {
+                    assert_eq!(e, &DriverEvent::Move { x: 1060, y: 590, coord: Coordinate::Abs });
+                }
+            }
         }
     }
 
